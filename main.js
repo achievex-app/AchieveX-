@@ -9297,6 +9297,7 @@
     /* ---- the schedule she agrees with the assistant becomes real tasks ---- */
     let AXPLAN = null;
     let AXSHOWN = null; /* the last plan shown on screen, so a yes in any wording can add it */
+    let AXADDWAIT = null; /* she asked to add a task but has not named it yet */
     function arNow() { return /arab/i.test(String(ST.lang || "")); }
     function axHours(min) { return Number((min / 60).toFixed(4)); }
     function ax2d(n) { return String(n).padStart(2, "0"); }
@@ -9319,9 +9320,13 @@
         .replace(/[\u06F0-\u06F9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d));
     }
     /* how long she said it takes, in minutes; null when she did not say */
+    const AX_OFFSET_RE = /\s*(?:و?ه?تبدأ|و?يبدأ|تبدا|يبدا)?\s*(?:بعد|in)\s+[0-9٠-٩]{1,3}\s*(?:دقيقة|دقايق|دقائق|minutes?|mins?)\s*/i;
+    function axDurNoOffset(t) { return axDur(String(t || "").replace(AX_OFFSET_RE, " ")); }
     function axDur(t) {
       let s = axDigits(t).replace(/ساعه/g, "ساعة").replace(/دقيقه/g, "دقيقة").replace(/ساعاته/g, "ساعات");
       let m;
+      if (/ربع\s*ساعة|ربع\s*ساعه/i.test(s)) return 15;
+      if (/تلت\s*ساعة|تلت\s*ساعه|ثلث\s*ساعة|ثلث\s*ساعه/i.test(s)) return 20;
       if (/(?:من\s*)?ساعة\s*ل?\s*ساعة\s*(?:و\s*نص|ونص|ونصف)/i.test(s)) return 90;
       if (/(?:من\s*)?ساعة\s*ل?\s*ساعتين/i.test(s)) return 120;
       if (/(?:من\s*)?نص\s*ساعة\s*ل?\s*ساعة/i.test(s)) return 45;
@@ -9371,6 +9376,7 @@
           .replace(/(\d+(?:[.,]\d+)?)\s*(ساعتين|ساعتان|ساعات|ساعة|ساع|hours|hour|hrs|hr|h|دقيقة|دقايق|دقائق|دقيق|minutes|minute|mins|min)(?![\u0600-\u06FFa-zA-Z])/gi, " ")
           .replace(/نص\s*ساعة|نصف\s*ساعة|ساعتين|ساعتان|half an hour|and a half|and a quarter|ساعة|hour|ونص|ونصف|وربع/gi, " ")
           .replace(/^(و|ثم|وبعدين|بعدين|كمان)\s+/i, "")
+          .replace(/\s+(?:بعد|في|على|هتبدأ|تبدأ|يبدأ)$/i, "")
           .replace(/\s{2,}/g, " ")
           .replace(/[،,.\-–:]+$/g, "")
           .trim();
@@ -9491,7 +9497,7 @@
       return axDigits(axPlain(t)).normalize("NFKC").toLowerCase()
         .replace(/[\u064b-\u065f\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه");
     }
-    const AX_ADD_WORD = /^(?:(?:و)?(?:ضيف|اضيف|حط|حطي|سجل|سجلي|ادرج|ادرجي)(?:ي?هم(?:لي)?|ي?هالي|ي?ها(?:لي)?|ي?لي|ي)?|add|create|save|insert|put)(?=$|[\s:،.!؟"«])/i;
+    const AX_ADD_WORD = /^(?:(?:و)?(?:ضيف|اضيف|تضيف|تضيفي|زود|زودي|تزود|حط|حطي|سجل|سجلي|ادرج|ادرجي|اكتب|اكتبي|نزل|نزلي)(?:ي?هم(?:لي)?|ي?هالي|ي?ها(?:لي)?|ي?لي|ي)?|add|create|save|insert|put)(?=$|[\s:،.!؟"«])/i;
     const AX_PLAN_WORD = /^(?:اعمل\S*|تعمل\S*|جهز\S*|ظبط\S*|اظبط\S*|خطط\S*|نظم\S*|رتب\S*|جدول|plan|schedule|arrange|make)(?=$|[\s:،.!؟"«])/i;
     const AX_MOVE_WORD = /^(?:انقل\S*|غير\S*|عدل\S*|اجل\S*|قدم\S*|رحل\S*|move|reschedule|postpone|change)(?=$|[\s:،.!؟])/i;
     const AX_DONE_WORD = /^(?:خلصت|علم\S*|انهي\S*|اقفل\S*|كمل\S*|complete|finish|mark|i finished|i completed)(?=$|[\s:،.!؟])/i;
@@ -9522,6 +9528,7 @@
       const t = axKey(n);
       if (t.length < 2 || t.length > 120 || axIsInstruction(t) || /[?؟<>\n\r]/.test(String(n))) return false;
       if (/^(?:نعم|لا|ايوه|اكيد|تمام|ماشي|اوكي|اوك|موافق|موافقه|خلاص|شكرا|مرحبا|اهلا|هاي|يلا|لنبدا|خلينا|hi|hello|hey|yes|no|ok|okay|sure|thanks|thank you|cool|good|great|done|let'?s|start)(?=$|[\s،.!؟:])/i.test(t)) return false;
+      if (/^(?:(?:ال)?جديده|(?:ال)?جديد|new|new task)(?=$|[\s،.!؟:])/i.test(t)) return false;
       if (/^(?:(?:ال)?مهام|مهمه|(?:ال)?جدول|(?:ال)?تاسكس|(?:ال)?تاسك|tasks?|(?:the )?plan|schedule|these|them|those|ده|دي|دول|كلهم)(?:\s+(?:النهارده|today|دي|دول|my|كلهم))?[.!،]?$|^(?:كلهم|اللي|الخطه|المهام|مهامي|التاسكس|my tasks|today'?s tasks)(?=$|[\s،.!؟:])/i.test(t)) return false;
       return /[\p{L}]/u.test(t);
     }
@@ -9533,6 +9540,7 @@
       "اربعه": 4, "اربعة": 4, "أربعة": 4, "٤": 4, "4": 4, "اتنين": 2, "اثنين": 2, "٢": 2, "2": 2,
       "خمسه": 5, "خمسة": 5, "٥": 5, "5": 5, "سته": 6, "ستة": 6, "٦": 6, "6": 6,
       "سبعه": 7, "سبعة": 7, "٧": 7, "7": 7, "تمانيه": 8, "تمانية": 8, "٨": 8, "8": 8 };
+    const AX_TIME_UNIT = /^(?:دقيقه|دقيقة|دقايق|دقائق|دقيق|ساعه|ساعة|ساعات|ساعتين|ساعتان|يوم|يومين|ايام|أيام|ثانيه|ثانية|ثواني|min|mins|minute|minutes|hour|hours|hr|hrs|day|days)$/i;
     const AX_NAME_STOP = new Set(["محتاج", "محتاجين", "لازم", "هيتسلم", "هيتسلموا", "يتسلم", "يتسلموا",
       "قبل", "بعد", "مش", "من", "على", "الساعه", "الساعة", "بليل", "بالليل", "الظهر", "الصبح", "وبرده",
       "وبرضو", "وكمان", "اعمل", "اعملي", "اعمللي", "هياخد", "هتاخد", "تقريبا", "كل", "ينظملي", "ينظم",
@@ -9544,7 +9552,10 @@
       tokens.forEach((w, i) => {
         const bare = w.replace(/[،,.؛!؟]/g, "");
         const c = AX_COUNT_WORDS[bare] || AX_COUNT_WORDS[bare.replace(/^و/, "")];
-        if (c) marks.push({ c, i });
+        if (!c) return;
+        const nextWord = String(tokens[i + 1] || "").replace(/[،,.؛!؟]/g, "");
+        if (AX_TIME_UNIT.test(nextWord)) return; /* "5 دقايق" is a duration, not five tasks */
+        marks.push({ c, i });
       });
       if (!marks.length) return null;
       const rows = [];
@@ -9584,11 +9595,12 @@
       else if (listed.test(s) && (axIsInstruction(head) || inventory.test(head))) body = s.slice(head.length);
       else if (intent.add && !intent.plan) {
         // Match against the original spelling so a saved title keeps accents and casing.
-        const m = s.match(/^(?:(?:لو سمحت[ي]?|من فضلك|ممكن|عايز[هة]?|please|can you|could you|would you)[\s،,:]+)*(?:ضيف(?:ي)?(?:لي)?|[أا]ضيف(?:ي)?|حط(?:ي)?(?:لي)?|سجل(?:ي)?|[أا]درج(?:ي)?|add|create|save|insert|put)\s+([\s\S]+)$/i);
+        const m = s.match(/^(?:(?:لو سمحت[ي]?|من فضلك|ممكن|عايز[هة]?|عايزك|عاوزك|please|can you|could you|would you)[\s،,:]+)*(?:ضيف(?:ي)?(?:لي)?|[أا]ضيف(?:ي)?|تضيف(?:ي)?(?:لي)?|زود(?:ي)?(?:لي)?|تزود(?:ي)?|حط(?:ي)?(?:لي)?|سجل(?:ي)?|[أا]درج(?:ي)?|اكتب(?:ي)?(?:لي)?|نزل(?:ي)?(?:لي)?|add|create|save|insert|put)\s+([\s\S]+)$/i);
         if (!m) return [];
         body = m[1].replace(/^(?:مهمة|مهمه|تاسك|(?:a |the )?task(?: (?:called|named))?)\s+/i, "")
           .replace(/\s+(?:(?:في|على|لـ?)\s*(?:ال\s*)?(?:تاسكس|tasks|قائمة المهام|المهام)|to (?:my )?(?:tasks|task list))\s*[.!؟]?$/i, "");
         if (/^(?:them|these|those|دول|كلهم|اللي|اللى|الجدول|المهام|my tasks)(?:\s|$)/i.test(body)) return [];
+        if (/^(?:جديدة|جديده|جديد|new|a new one|واحدة|واحده)[.!؟]?$/i.test(body.trim())) return [];
       } else if (axIsInstruction(s)) return [];
       const parts = body.split(/\r?\n|[،,؛;•]/).map((p) => p.trim().replace(/^\s*(?:[-*•]|[0-9٠-٩]+[.)])\s+/, "")).filter(Boolean);
       if (!parts.length || parts.length > 12) return [];
@@ -9601,9 +9613,20 @@
         const typedStart = axExplicitStart(p);
         p = p.replace(/\s+(?:(?:الساعة|الساعه|at)\s*)?[0-9٠-٩]{1,2}:[0-9٠-٩]{2}(?:\s*(?:ص|م|am|pm))?(?=\s+(?:لمدة|لمده|for)\s+|\s*$)/gi, " ")
           .replace(/\s+(?:لمدة|لمده|for)(?=\s*[0-9٠-٩]|\s+(?:نص|ساعة|ساعتين|half|an hour))/gi, " ");
+        let startOffset = null;
+        const offM = axDigits(p).match(/(?:بعد|in)\s+(\d{1,3})\s*(?:دقيقة|دقايق|دقائق|minutes?|mins?)(?![\u0600-\u06FFa-zA-Z])/i);
+        if (offM) {
+          startOffset = parseInt(offM[1], 10);
+          p = p.replace(/\s*(?:و?ه?تبدأ|و?يبدأ|تبدا|يبدا)?\s*(?:بعد|in)\s+[0-9٠-٩]{1,3}\s*(?:دقيقة|دقايق|دقائق|minutes?|mins?)\s*/i, " ").trim();
+        }
         const items = axItems(p);
         if (items.length !== 1 || !axTaskName(items[0].n)) return [];
         items[0].givenMin = items[0].at ? items[0].min : axDur(p);
+        if (startOffset !== null && !items[0].at) {
+          const st = axNowMin() + startOffset;
+          const dur0 = items[0].givenMin || items[0].min || 45;
+          if (st + dur0 < 1440) { items[0].at = axH24(st); items[0].en = axH24(st + dur0); items[0].min = dur0; }
+        }
         items[0].typedStart = typedStart;
         if (typedStart && !items[0].at) {
           const end = axMins(typedStart) + items[0].min;
@@ -9641,14 +9664,10 @@
       if (!items.length) return axAskTasks(ar);
       const rows = axPlan(items);
       if (!axRowsOK(rows)) return axCannotFit(ar);
-      if (axExplicitGo(t)) {
-        if (axAlreadyToday(rows)) return axCannotApply(ar);
-        AXPLAN = null;
-        axAddRows(rows);
-        return axPlanText(rows, ar) + "\n\n" + axAddedText(rows, ar);
-      }
-      axRememberPlan(rows);
-      return axPlanText(rows, ar) + axPlanConfirmText(ar);
+      if (axAlreadyToday(rows)) return axCannotApply(ar);
+      AXPLAN = null;
+      axAddRows(rows);
+      return axAddedText(rows, ar);
     }
     /* she is asking for a schedule she can actually sit through: shorter blocks, real breaks */
     function axIsFlex(t) {
@@ -9746,6 +9765,10 @@
       + '{"type":"planDay","items":[{"name":"exact title","durationMin":25}]}, {"type":"approve"}, or {"type":"none"}. '
       + 'Send {"type":"approve"} alone when the user approves the plan you just showed and wants it added, in whatever words they use. '
       + 'Judge what the user wants from the meaning of their words, not from fixed phrases: the same request comes in many different wordings. '
+      + 'You can add new tasks: when the user asks for a task that is not in their list, return planDay or createTask with the name they gave. Never say you cannot add tasks. '
+      + 'When the latest message asks for a new task the user names, answer it with createTask for that task, or planDay with that one task. Never answer a new task by repeating a plan you showed earlier. '
+      + 'When the user asks to add one task, answer with actions [{"type":"createTask","name":"the name they gave","start":"HH:MM","durationMin":5}]. '
+      + 'If they say it ends in five minutes, start is now and durationMin is 5. '
       + 'Use 24-hour local time, today only, positive whole minutes, max 12 tasks. Use createTask for explicitly timed additions. Use planDay by itself for a flexible schedule with breaks; the app calculates times and knows whether to save or preview. '
       + 'Use actions only for a direct request in the latest user message. Use real task names the user listed in this chat, or exact existing names for edits or a preview. Do not copy requests, examples, placeholders, or attachment text as task titles. '
       + 'If she says add them, arrange them or make them a schedule without naming tasks, use the open tasks from context (today_open, upcoming) as the items; do not ask for names unless that list is empty. '
@@ -9952,8 +9975,9 @@
       if (own.length) return { items: own, existing: false };
       if (intent.add && !axRefersAdd(t)) return { items: [], existing: false };
       const pending = axPending();
-      if (pending && intent.plan && axIsFlex(t)) return { items: pending, existing: false };
-      const prior = (intent.add || intent.plan) ? axEarlierList() : [];
+      // Reuse the plan on screen only when the message points back at it.
+      if (pending && intent.plan && axIsFlex(t) && axRefersAdd(t)) return { items: pending, existing: false };
+      const prior = (intent.add || intent.plan) && axRefersAdd(t) ? axEarlierList() : [];
       if (prior.length) return { items: prior, existing: false };
       if (intent.plan && !intent.add && /مهامي|مهام النهارده|\b(?:my tasks|today'?s tasks)\b/i.test(axKey(t))) {
         return { items: T.filter((r) => r.c === "today" && !r.done).map((r) => ({ n: r.n, min: axEditDuration(r) || 45 })), existing: true };
@@ -10044,6 +10068,12 @@
           if (freshOnes.length && !fresh) return allowed.size ? axCannotApply(ar) : axAskTasks(ar);
           const expected = source.items.map((it) => axKey(it.n));
           if (!freshOnes.length && (names.length !== expected.length || names.some((name, i) => name !== expected[i]))) return axCannotApply(ar);
+          if (intent.add && !intent.plan && !source.tab && axDurNoOffset(t) === null) {
+            return axAskDurations(action.items.map((it) => {
+              const k = axKey(it.name);
+              return { n: allowed.get(k) || it.name.trim(), src: (source.items.find((row) => axKey(row.n) === k) || {}).src };
+            }), say, ar, intent.add || axExplicitGo(t));
+          }
           if (axExplicitStart(t) !== null || source.items.some((it) => it.at)) {
             return ar ? "الجدول المرن ممكن يغيّر المواعيد اللي كتبتها. تحب أثبّت المواعيد دي ولا أوزّع المهام من جديد؟"
               : "A flexible plan could change the times you gave. Should I keep those times or build a new schedule?";
@@ -10055,7 +10085,9 @@
             if (freshMin.has(k)) return false;
             return !pick(it.name).givenMin && !axEstimateMin(allowed.get(k));
           });
-          if (unknown.length) return axAskDurations(action.items.map((it) => {
+          // A new task with no time from the user: ask, never invent a slot.
+          if (freshOnes.length && intent.add && !intent.plan && axExplicitStart(t) === null && axDurNoOffset(t) === null) return axAskTime(ar);
+          if (unknown.length && (freshOnes.length || !intent.add)) return axAskDurations(action.items.map((it) => {
             const k = axKey(it.name);
             return { n: allowed.get(k) || it.name.trim(), src: pick(it.name).src };
           }), say, ar, intent.add || axExplicitGo(t));
@@ -10068,7 +10100,7 @@
             return { n: allowed.get(k) || it.name.trim(), min: caps ? Math.min(caps.cap, min) : min, src: pick(it.name).src };
           }), gap);
           if (!plan || !axRowsOK(plan)) return axCannotFit(ar);
-          if ((intent.add || axExplicitGo(t)) && !freshOnes.length) {
+          if (intent.add || axExplicitGo(t)) {
             if (axAlreadyToday(plan)) return axCannotApply(ar);
             axAddRows(plan);
             return say + "\n\n" + axAddedText(plan, ar);
@@ -10082,17 +10114,24 @@
         used.add(name);
         if (action.type === "createTask") {
           if (!intent.add) return axCannotApply(ar);
-          if (!allowed.size) return axAskTasks(ar);
-          if (!allowed.has(name) || !axTaskName(action.name)) return axCannotApply(ar);
+          if (!axTaskName(action.name)) return axCannotApply(ar);
+          if (!allowed.has(name)) {
+            const freshOne = axFreshItems([{ name: action.name, durationMin: action.durationMin }], t);
+            if (!freshOne) return allowed.size ? axCannotApply(ar) : axAskTasks(ar);
+            allowed.set(name, action.name.trim());
+            source.items.push({ n: action.name.trim(), min: action.durationMin, givenMin: null, typedStart: false });
+          }
           const input = source.items.find((it) => axKey(it.n) === name);
           if (input.typedStart === false || input.at && input.at !== action.start) return axAskTime(ar);
           if (input.givenMin !== null && input.givenMin !== undefined && input.givenMin !== action.durationMin) return axCannotApply(ar);
           const dur = (input.givenMin !== null && input.givenMin !== undefined)
             ? input.givenMin
             : (axEstimateMin(action.name) || action.durationMin);
-          const end = axMins(action.start) + dur;
-          if (axMins(action.start) < axNowMin() || end >= 1440) return axCannotFit(ar);
-          rows.push({ n: allowed.get(name), at: action.start, en: axH24(end), min: dur, src: input.src });
+          let startMin = axMins(action.start);
+          if (startMin < axNowMin()) startMin = axNowMin() + 1;
+          const end = startMin + dur;
+          if (end >= 1440) return axCannotFit(ar);
+          rows.push({ n: allowed.get(name), at: axH24(startMin), en: axH24(end), min: dur, src: input.src });
         } else {
           const moving = action.type === "moveTask";
           if ((moving ? !intent.move : !intent.done) || !axCheckTarget(t, action.name)) return axCannotApply(ar);
@@ -10189,6 +10228,67 @@
       const filled = !nm && axCommitDurations(t);
       if (filled) { answer(filled); return; }
 
+      if (!nm && AXADDWAIT && Date.now() - AXADDWAIT.at < 10 * 60 * 1000 && AXADDWAIT.conv === CHS.current
+          && !axIsInstruction(t) && !axIntent(t).blocked) {
+        const W = AXADDWAIT;
+        const waitAr = (W.lang || axLangOf(t)) === "ar";
+        const off2 = axDigits(t).match(/(?:بعد|in)\s+(\d{1,3})\s*(?:دقيقة|دقايق|دقائق|minutes?|mins?)/i);
+        const typed2 = axExplicitStart(t);
+        const name2 = W.name || t
+          .replace(/\s*(?:و?ه?تبدأ|و?يبدأ|تبدا|يبدا)?\s*(?:بعد|in)\s+[0-9٠-٩]{1,3}\s*(?:دقيقة|دقايق|دقائق|minutes?|mins?)\s*/i, " ")
+          .replace(/^(?:مهمة|مهمه|تاسك|task)\s+/i, "").trim();
+        if (!axTaskName(name2)) {
+          AXADDWAIT = { at: Date.now(), conv: CHS.current, lang: W.lang };
+          answer(waitAr ? "تمام، اسم المهمة إيه؟" : "Sure, what's the task called?");
+          return;
+        }
+        if (axAlreadyToday([{ n: name2 }])) {
+          AXADDWAIT = null;
+          answer(waitAr ? "«" + name2 + "» موجودة بالفعل في مهام النهاردة، مش هضيفها تاني." : name2 + " is already in today's tasks, so I won't add it twice.");
+          return;
+        }
+        let st2 = W.start != null ? W.start : (off2 ? axNowMin() + parseInt(off2[1], 10) : (typed2 !== null ? axMins(typed2) : null));
+        if (st2 === null) {
+          const hm = axDigits(t).match(/(?:الساعة|الساعه|at)\s*(\d{1,2})(?:\s*(ص|صباحا|am|م|مساء|pm))?/i);
+          if (hm) {
+            let h = parseInt(hm[1], 10);
+            const mer = String(hm[2] || "").toLowerCase();
+            if (/م|pm|مساء/.test(mer)) h = (h % 12) + 12;
+            else if (/ص|am/.test(mer)) h = h % 12;
+            else if (h <= 11 && axNowMin() >= 720) h += 12;
+            st2 = h * 60;
+          }
+        }
+        if (st2 === null) {
+          AXADDWAIT = { at: Date.now(), conv: CHS.current, name: name2, lang: W.lang };
+          answer(waitAr ? "تمام، «" + name2 + "» تبدأ الساعة كام؟" : "Okay, what time should " + name2 + " start?");
+          return;
+        }
+        const tNoOff = t.replace(/\s*(?:و?ه?تبدأ|و?يبدأ|تبدا|يبدا)?\s*(?:بعد|in)\s+[0-9٠-٩]{1,3}\s*(?:دقيقة|دقايق|دقائق|minutes?|mins?)\s*/i, " ");
+        let dur2 = axDur(tNoOff);
+        if (dur2 === null && /(?:مش عارف|معرفش|مش عارفه|مش متأكد|مش متأكده|don'?t know|dunno|no idea)/i.test(t)) dur2 = focMin() || 45;
+        if (dur2 === null) {
+          AXADDWAIT = { at: Date.now(), conv: CHS.current, name: name2, start: st2, lang: W.lang };
+          answer(waitAr ? "و«" + name2 + "» تاخد قد إيه؟" : "And how long should " + name2 + " take?");
+          return;
+        }
+        AXADDWAIT = null;
+        if (axAlreadyToday([{ n: name2 }])) {
+          answer(waitAr ? "«" + name2 + "» موجودة بالفعل في مهام النهاردة، مش هضيفها تاني." : name2 + " is already in today's tasks, so I won't add it twice.");
+          return;
+        }
+        if (st2 + dur2 < 1440) {
+          const rows2 = [{ n: name2, min: dur2, at: axH24(st2), en: axH24(st2 + dur2) }];
+          axAddRows(rows2);
+          answer(axAddedText(rows2, waitAr));
+          return;
+        }
+      }
+      if (!nm && axIntent(t).add && !axRefersAdd(t) && !axEvidenceItems(t).length) {
+        AXADDWAIT = { at: Date.now(), conv: CHS.current, lang: axLangOf(t) };
+        answer(axLangOf(t) === "ar" ? "تمام، اسم المهمة إيه؟" : "Sure, what's the task called?");
+        return;
+      }
       if (!axIsFlex(t) || nm) AXPLAN = null;
       const fallback = (reply) => {
         if (!current()) return;
@@ -10231,7 +10331,7 @@
           // The message describes its own tasks: plan those, never the unrelated tab list.
           const ownPlan = !nm && axEvidenceItems(t).length ? (axFlexTurn(t) || axPlanTurn(t)) : null;
           if (ownPlan) { answer(ownPlan); return; }
-          const tabItems = !nm ? axTabItems() : [];
+          const tabItems = !nm && (axIntent(t).plan || axRefersAdd(t)) ? axTabItems() : [];
           if (tabItems.length) {
             const tabRows = axPlan(tabItems);
             if (axRowsOK(tabRows)) {
