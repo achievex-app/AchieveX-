@@ -60,8 +60,46 @@
     return shortest ? D.idx[shortest] : null;
   }
 
-  function lookup(q) {
-    var soc = find(q);
+  /* her words win: only an exact occupation name or a true alias resolves to a dataset
+     plan; a phrase that merely resembles a title ("content creator") gets nothing here
+     and the plan is built from her own words instead. */
+  /* Words that name a role only vaguely, or that the alias table points at a different
+     occupation ("content creator" -> Writers and Authors, "product manager" -> Marketing
+     Managers). These never resolve here: the plan is built from her own words instead. */
+  var VAGUE = {
+    'manager': 1, 'engineer': 1, 'designer': 1, 'marketing': 1, 'sales': 1, 'logistics': 1,
+    'safety': 1, 'social media': 1, 'hr': 1, 'qa': 1, 'purchasing': 1, 'quality control': 1,
+    'customer service': 1, 'call center': 1, 'retail': 1, 'real estate': 1, 'insurance': 1,
+    'bank': 1, 'entrepreneur': 1, 'business owner': 1, 'air conditioning': 1,
+    'content creator': 1, 'product manager': 1, 'professor': 1, 'midwife': 1, 'banker': 1,
+    'data analyst': 1, 'business analyst': 1, 'ui designer': 1, 'ux designer': 1,
+    'motion designer': 1,
+    '\u0645\u0647\u0646\u062f\u0633': 1, '\u0645\u0635\u0645\u0645': 1, '\u062a\u0633\u0648\u064a\u0642': 1,
+    '\u0633\u0648\u0634\u064a\u0627\u0644 \u0645\u064a\u062f\u064a\u0627': 1,
+    '\u0643\u0627\u062a\u0628 \u0645\u062d\u062a\u0648\u064a': 1,
+    '\u0645\u062f\u064a\u0631 \u0645\u0646\u062a\u062c': 1,
+    '\u0627\u0633\u062a\u0627\u0630 \u062c\u0627\u0645\u0639\u064a': 1,
+    '\u0631\u062c\u0644 \u0627\u0639\u0645\u0627\u0644': 1, '\u0639\u0642\u0627\u0631\u0627\u062a': 1,
+    '\u062a\u0627\u0645\u064a\u0646': 1, '\u0628\u0646\u0648\u0643': 1,
+    '\u0627\u062f\u0627\u0631\u0647 \u0627\u0639\u0645\u0627\u0644': 1,
+    '\u0645\u062d\u0644\u0644 \u0627\u0639\u0645\u0627\u0644': 1,
+    '\u0645\u062d\u0644\u0644 \u0628\u064a\u0627\u0646\u0627\u062a': 1,
+    '\u062c\u0648\u062f\u0647': 1, '\u0634\u062d\u0646': 1, '\u0636\u064a\u0627\u0641\u0647': 1,
+    '\u0633\u064a\u0627\u062d\u0647': 1, '\u0645\u0648\u0638\u0641': 1,
+    '\u0645\u0628\u064a\u0639\u0627\u062a': 1, '\u0633\u064a\u0644\u0632': 1
+  };
+
+  function findStrict(q) {
+    var n = norm(q);
+    if (!n) return null;
+    if (VAGUE[n]) return null;
+    if (AR[n]) return AR[n];
+    if (EN[n]) return EN[n];
+    if (D.idx[n]) return D.idx[n];
+    return null;
+  }
+
+  function build(soc) {
     if (!soc || !D.occ[soc]) return null;
     var o = D.occ[soc], out = [];
     if (o[2]) o[2].split('|').forEach(function (x) { out.push([x, 0, 'What you would do']); });
@@ -72,11 +110,16 @@
     return { soc: soc, title: o[0], items: out };
   }
 
+  function lookup(q) { return build(find(q)); }
+  function lookupStrict(q) { return build(findStrict(q)); }
+
   root.AchieveXJobs = {
     version: D.v,
     occupations: Object.keys(D.occ).length,
     find: find,
+    findStrict: findStrict,
     lookup: lookup,
+    lookupStrict: lookupStrict,
     norm: norm
   };
 })(typeof window !== 'undefined' ? window : this);
