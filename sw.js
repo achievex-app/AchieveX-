@@ -1,5 +1,5 @@
 /* AchieveX service worker. Bump CACHE when index.html changes. */
-const CACHE = 'achievex-v2';
+const CACHE = 'achievex-v3';
 const ASSETS = ['./', './index.html', './manifest.json',
   './icon-192x192.png', './icon-512x512.png', './icon-512x512-maskable.png'];
 

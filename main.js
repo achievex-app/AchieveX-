@@ -7311,6 +7311,7 @@
     let T = BOOT.tasks;
     let GEO = null;
     let NOTIF = "unknown";
+    let AXNOTIFASKED = 0;
     function syncNotif() {
       if (window.AchieveXReminders) window.AchieveXReminders.state((v) => { NOTIF = v; });
     }
@@ -7322,11 +7323,25 @@
     function syncWatch() {
       const n = window.AchievexNative;
       if (!n || !n.setPlaces) return;
-      const rows = PL.filter((p) => p.lat !== null && p.lat !== undefined && p.lon !== null && p.lon !== undefined)
-        .map((p) => {
+      /* a category place covers many shops: the closed-app watch has to know every one of them,
+         otherwise it only ever watches the single point the search was run from */
+      const rowsOut = [];
+      PL.filter((p) => p.lat !== null && p.lat !== undefined && p.lon !== null && p.lon !== undefined)
+        .forEach((p) => {
           const openHere = (p.t || []).filter((x) => !x.d).length;
-          return [p.id, p.lat, p.lon, p.r || 300, String(p.n).replace(/\|/g, " "), openHere].join("|");
-        }).join("\n");
+          const nm = String(p.n).replace(/\|/g, " ");
+          const shops = catShops(p.id);
+          if (shops.length) {
+            const term = String(catTerm(p.id)).replace(/\|/g, " ");
+            shops.forEach((sh, i) => {
+              if (sh.lat === null || sh.lat === undefined || sh.lon === null || sh.lon === undefined) return;
+              rowsOut.push([p.id + "#" + i, sh.lat, sh.lon, p.r || 300, nm, 0, p.id, term].join("|"));
+            });
+          } else {
+            rowsOut.push([p.id, p.lat, p.lon, p.r || 300, nm, openHere].join("|"));
+          }
+        });
+      const rows = rowsOut.join("\n");
       n.setPlaces(rows);
       const loc = n.locState ? n.locState() : "prompt";
       const want = !!(ST.t && ST.t.loc) && !!rows && loc === "granted";
@@ -7744,6 +7759,15 @@
         return out;
       } catch (e) { return {}; }
     })();
+    /* the last time a category alert was raised, per category: five supermarkets in one street
+       are still one reminder */
+    let CATLAST = (function () {
+      try {
+        const v = JSON.parse(localStorage.getItem("achievex.cat.v1") || "{}");
+        return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+      } catch (e) { return {}; }
+    })();
+    const CATGAP = 30 * 60 * 1000;
     function distM(a1, b1, a2, b2) {
       const R2 = 6371000, r = Math.PI / 180;
       const dLat = (a2 - a1) * r, dLon = (b2 - b1) * r;
@@ -7760,14 +7784,20 @@
       fix(function (g) {
         if (!g) return;
         places.forEach((p) => {
-          const inside = distM(g.lat, g.lon, p.lat, p.lon) <= (p.r || 300);
+          /* a category place covers many shops: being near any of them counts as arriving */
+          const covered = catShops(p.id);
+          const inside = covered.length
+            ? covered.some((sh) => distM(g.lat, g.lon, sh.lat, sh.lon) <= (p.r || 300))
+            : distM(g.lat, g.lon, p.lat, p.lon) <= (p.r || 300);
           const was = !!LASTIN[p.id];
           LASTIN[p.id] = inside; saveNear();
           if (!inside || was) return;
           const open = (p.t || []).filter((x) => !x.d).length;
-          /* a task she finished is not offered again: nothing open here, nothing to say */
-          if (!open) return;
-          const body = open === 1 ? "1 task waiting here" : open + " tasks waiting here";
+          /* a saved place with nothing open says nothing; a category place speaks for itself */
+          if (!open && !covered.length) return;
+          if (covered.length && Date.now() - (CATLAST[p.id] || 0) < CATGAP) return;
+          if (covered.length) { CATLAST[p.id] = Date.now(); saveNear(); }
+          const body = covered.length ? ("A " + catTerm(p.id) + " is right here") : (open === 1 ? "1 task waiting here" : open + " tasks waiting here");
           /* straight to a notification when the app can post one; the alarm path only as a fallback */
           axNotify("task", p.n, body, p.id, false);
         });
@@ -7865,9 +7895,17 @@
          itself when the app is not on screen: the card goes in silent in the first case, so
          the sound is never heard twice */
       const onScreen = document.visibilityState === "visible";
-      if (onScreen && !(ST.t && ST.t.snd === false)) playTone(ST.tone || "Soft chime");
+      const wantsTone = onScreen && !(ST.t && ST.t.snd === false) && ST.tone !== "Silent";
+      if (wantsTone) {
+        playTone(ST.tone || "Soft chime", function () {
+          /* the page could not make the sound (no tone file, media volume at zero):
+             the phone's own card rings instead of staying silent */
+          axNotify("session", "Session complete",
+            P.len + " min focused. Take a " + brkMin() + " min break.", "break", true, false);
+        });
+      }
       axNotify("session", "Session complete",
-        P.len + " min focused. Take a " + brkMin() + " min break.", "break", true, onScreen);
+        P.len + " min focused. Take a " + brkMin() + " min break.", "break", true, wantsTone);
     }
     /* the break a notification asked for: the app opens already on it */
     function axStartBreak() {
@@ -8091,7 +8129,7 @@
       upd();
     })();
     const fmt2 = (h, m) => String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
-    const subHd = (t, p, from) => `<div class="hd" style="padding-bottom:46px"><div class="br"><div class="lg"><i></i><i></i><i></i></div>AchieveX<span style="margin-left:auto;font-size:13px;opacity:.6;font-weight:600">${t}</span></div></div><div class="bd" style="padding-top:12px"><div data-hc="${reg(function(event) {
+    const subHd = (t, p, from, band) => `<div class="hd" style="padding-bottom:46px"><div class="br"><div class="lg"><i></i><i></i><i></i></div>AchieveX<span style="margin-left:auto;font-size:13px;opacity:.6;font-weight:600">${band || t}</span></div></div><div class="bd" style="padding-top:12px"><div data-hc="${reg(function(event) {
       from();
     })}" style="display:inline-flex;align-items:center;gap:2px;cursor:pointer;color:var(--n);font-weight:700;font-size:14px;padding:4px 0">${CHL}${NM[from.name] || "Back"}</div><h1 style="font-size:28px;color:var(--n);margin:12px 0 4px;line-height:1.15">${t}</h1><p style="font-size:14px;color:var(--m);margin-bottom:18px">${p}</p>`;
     const orow = (a, sub, sel, act, last) => `<div data-hc="${reg(act)}" style="display:flex;align-items:center;gap:14px;padding:15px 0;${last ? "" : "border-bottom:1px solid #eceaf4;"}cursor:pointer"><div style="flex:1"><b style="display:block;font-size:17px;color:var(--n)">${a}</b>${sub ? `<small style="display:block;font-size:12px;color:var(--m);margin-top:2px">${sub}</small>` : ""}</div><div style="width:26px;height:26px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;${sel ? "background:#34d399" : "border:2px solid #cfcde3"}">${sel ? '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#fff" stroke-width="3.500" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>' : ""}</div></div>`;
@@ -8103,7 +8141,7 @@
       const p = [h ? h + " h" : "", m ? m + " min" : "", x ? x + " s" : ""].filter(Boolean);
       return p.length ? p.join(" ") : "0 min";
     };
-    const NM = { privScr: "Privacy", settings: "Settings", profile: "Profile", fprefs: "Focus preferences" };
+    const NM = { privScr: "Privacy", settings: "Settings", profile: "Profile", fprefs: "Focus preferences", placesV: "Places" };
     const CHL = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#2d2a55" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>';
     function wsheet(title, desc, cols, done) {
       const ph4 = document.getElementById("ph"), IH = 40;
@@ -8219,17 +8257,17 @@
       "Wood block": "ax_wood_block", "Birdsong": "ax_birdsong", "Marimba": "ax_marimba",
       "Rising chime": "ax_rising_chime", "Low gong": "ax_low_gong" };
     let toneAudio = null;
-    function playTone(name) {
+    function playTone(name, onFail) {
       const f = TONE_FILE[name];
-      if (!f) return;
+      if (!f) { if (onFail) onFail(); return; }
       try {
         if (!toneAudio) toneAudio = new Audio();
         toneAudio.pause();
         toneAudio.currentTime = 0;
-        toneAudio.src = (window.__TONE_DATA && window.__TONE_DATA[f]) || "tones/" + f + ".ogg";
+        toneAudio.src = (window.__TONE_DATA && window.__TONE_DATA[f]) || "tones/" + f + ".mp3";
         const p = toneAudio.play();
-        if (p && p.catch) p.catch(function () { });
-      } catch (e) { /* no sound here */ }
+        if (p && p.catch) p.catch(function () { if (onFail) onFail(); });
+      } catch (e) { if (onFail) onFail(); }
     }
     /* the phone keeps a notification channel per tone, so it has to be told which one */
     function syncTone() {
@@ -8310,14 +8348,131 @@
     }
     let PV;
     let DL = 0, DLT = "";
+    /* the export keeps its own state: DLT is the text typed on Delete my account */
+    let DLDONE = 0, DLPATH = "", DLERR = "";
+    const MAX_EXPORT = 8 * 1024 * 1024;
+    /* ---- real export: builds a ZIP of her data and saves it on the phone ---- */
+    function crcTable() {
+      if (crcTable.t) return crcTable.t;
+      const t = [];
+      for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; }
+      crcTable.t = t;
+      return t;
+    }
+    function crc32(u8) {
+      const t = crcTable(); let c = 0xFFFFFFFF;
+      for (let i = 0; i < u8.length; i++) c = t[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+      return (c ^ 0xFFFFFFFF) >>> 0;
+    }
+    function u8cat(list) {
+      let len = 0;
+      for (let i = 0; i < list.length; i++) len += list[i].length;
+      const out = new Uint8Array(len); let at = 0;
+      for (let i = 0; i < list.length; i++) { out.set(list[i], at); at += list[i].length; }
+      return out;
+    }
+    function u16(v) { return new Uint8Array([v & 255, (v >>> 8) & 255]); }
+    function u32(v) { return new Uint8Array([v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255]); }
+    function zipStore(files) {
+      const enc = new TextEncoder();
+      const parts = [], central = [];
+      const now = new Date();
+      const dt = (((now.getFullYear() - 1980) & 127) << 9) | (((now.getMonth() + 1) & 15) << 5) | (now.getDate() & 31);
+      const tm = ((now.getHours() & 31) << 11) | ((now.getMinutes() & 63) << 5) | ((now.getSeconds() >> 1) & 31);
+      let offset = 0;
+      files.forEach((f) => {
+        const name = enc.encode(f.name), data = f.data, crc = crc32(data);
+        const local = u8cat([u32(0x04034b50), u16(20), u16(0x0800), u16(0), u16(tm), u16(dt), u32(crc), u32(data.length), u32(data.length), u16(name.length), u16(0), name]);
+        parts.push(local, data);
+        central.push(u8cat([u32(0x02014b50), u16(20), u16(20), u16(0x0800), u16(0), u16(tm), u16(dt), u32(crc), u32(data.length), u32(data.length), u16(name.length), u16(0), u16(0), u16(0), u16(0), u32(0), u32(offset), name]));
+        offset += local.length + data.length;
+      });
+      const cd = u8cat(central);
+      const end = u8cat([u32(0x06054b50), u16(0), u16(0), u16(files.length), u16(files.length), u32(cd.length), u32(offset), u16(0)]);
+      return u8cat(parts.concat([cd, end]));
+    }
+    function toBase64(u8) {
+      let s = "";
+      for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+      return btoa(s);
+    }
+    function csvBytes(rows) {
+      const enc = new TextEncoder();
+      if (!rows || !rows.length) return enc.encode("");
+      const keys = [];
+      rows.forEach((r) => Object.keys(r).forEach((k) => { if (keys.indexOf(k) < 0) keys.push(k); }));
+      const cell = (v) => {
+        if (v === null || v === undefined) return "";
+        if (typeof v === "object") v = JSON.stringify(v);
+        v = String(v);
+        return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+      };
+      const lines = [keys.join(",")].concat(rows.map((r) => keys.map((k) => cell(r[k])).join(",")));
+      return enc.encode(lines.join("\n") + "\n");
+    }
+    function exportData() {
+      let where = "";
+      try {
+        const st = window.AchieveXData ? window.AchieveXData.load() : { sessions: [] };
+        const rh = rhythmDays();
+        const rhRows = Object.keys(rh).map((d) => { const v = rh[d] || {}; const row = { date: d }; Object.keys(v).forEach((k) => { row[k] = v[k]; }); return row; });
+        const payload = {
+          app: "AchieveX", build: "4.43", exported_at: new Date().toISOString(),
+          tasks: T, places: PL, focus_sessions: st.sessions || [], settings: ST, rhythm: rh
+        };
+        const enc = new TextEncoder();
+        const files = [
+          { name: "achievex-data.json", data: enc.encode(JSON.stringify(payload, null, 2)) },
+          { name: "tasks.csv", data: csvBytes(T) },
+          { name: "places.csv", data: csvBytes(PL) },
+          { name: "focus_sessions.csv", data: csvBytes(st.sessions || []) },
+          { name: "rhythm.csv", data: csvBytes(rhRows) }
+        ];
+        let total = 0;
+        files.forEach((f) => { total += f.data.length; });
+        if (total > MAX_EXPORT) {
+          DLDONE = 2;
+          DLERR = "Your data is larger than one file can hold (over 8 MB). Nothing was written.";
+          dlScr();
+          return;
+        }
+        const zip = zipStore(files);
+        const fname = "achievex-data-" + new Date().toISOString().slice(0, 10) + ".zip";
+        const N = window.AchievexNative;
+        if (N && N.saveFile) {
+          where = String(N.saveFile(fname, toBase64(zip)) || "");
+          if (!where || where.indexOf("ERR:") === 0) {
+            DLDONE = 2;
+            DLERR = where ? where.replace(/^ERR:/, "") : "The phone did not confirm the save.";
+          } else {
+            DLDONE = 1; DLPATH = where;
+          }
+        } else {
+          const url = URL.createObjectURL(new Blob([zip], { type: "application/zip" }));
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = fname;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+          DLDONE = 1; DLPATH = fname;
+        }
+      } catch (err) {
+        DLDONE = 2;
+        DLERR = "The file could not be built: " + (err && err.message ? err.message : String(err));
+      }
+      dlScr();
+    }
     function dlScr() {
       const e = show("sb2");
       const items = [["Sessions", "Every focus and break session"], ["Tasks", "Names, categories and due dates"], ["Sleep entries", "Hours you logged in Rhythm"], ["Settings", "Your durations, tone and preferences"]];
       const row2 = (a, b, last) => `<div style="display:flex;align-items:center;gap:14px;padding:14px 0;${last ? "" : "border-bottom:1px solid #eceaf4;"}"><div style="width:26px;height:26px;border-radius:50%;background:#34d399;display:flex;align-items:center;justify-content:center;flex:none"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="#2d2a55" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg></div><div style="flex:1"><b style="display:block;font-size:16px;color:var(--n)">${a}</b><small style="font-size:12px;color:var(--m)">${b}</small></div></div>`;
-      e.innerHTML = subHd("Download my data", "A copy of what AchieveX keeps", privScr) + body2(`<div style="font-size:12px;font-weight:700;letter-spacing:.12em;color:var(--m);margin:6px 8px 10px">WHAT IS INCLUDED</div><div class="card" style="padding:4px 20px;border-radius:24px">${items.map((x, i) => row2(x[0], x[1], i == items.length - 1)).join("")}</div><div class="card" style="padding:16px 20px;border-radius:24px;margin-top:14px;display:flex;align-items:center;gap:14px"><div style="flex:1"><b style="display:block;font-size:16px;color:var(--n)">Format</b><small style="font-size:12px;color:var(--m)">One ZIP file with JSON and CSV files</small></div><span style="background:#e8e6f6;color:var(--n);font-weight:700;font-size:13px;border-radius:14px;padding:6px 12px">ZIP</span></div>` + (DL ? `<div class="card" style="padding:18px 20px;border-radius:24px;margin-top:14px;background:#d1fae5;display:flex;align-items:center;gap:14px"><div style="width:34px;height:34px;border-radius:50%;background:#34d399;display:flex;align-items:center;justify-content:center;flex:none"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#2d2a55" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg></div><div><b style="display:block;font-size:16px;color:#065f46">Requested</b><small style="font-size:13px;color:#065f46">We will email alex.morgan@gmail.com when it is ready.</small></div></div><button class="bt" style="margin-top:16px;opacity:.5;pointer-events:none">Request sent</button>` : `<button class="bt d" data-hc="${reg(function(event) {
-        DL = 1;
-        dlScr();
-      })}" style="margin-top:16px">Request my data</button>`) + note2("The file is usually ready within a day. This is a demo, nothing is sent."));
+      const saved = DLDONE === 1, failed = DLDONE === 2;
+      const card = saved ? `<div class="card" style="padding:18px 20px;border-radius:24px;margin-top:14px;background:#d1fae5;display:flex;align-items:center;gap:14px"><div style="width:34px;height:34px;border-radius:50%;background:#34d399;display:flex;align-items:center;justify-content:center;flex:none"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#2d2a55" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg></div><div><b style="display:block;font-size:16px;color:#065f46">Saved</b><small style="font-size:13px;color:#065f46">${esc(DLPATH || "Downloads")}</small></div></div>`
+        : failed ? `<div class="card" style="padding:18px 20px;border-radius:24px;margin-top:14px;background:#fdecea;display:flex;align-items:center;gap:14px"><div style="width:34px;height:34px;border-radius:50%;background:#d0584c;display:flex;align-items:center;justify-content:center;flex:none"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg></div><div><b style="display:block;font-size:16px;color:#b3392e">Not saved</b><small style="font-size:13px;color:#7a2a22">${esc(DLERR || "The file could not be written.")}</small></div></div>`
+        : "";
+      e.innerHTML = subHd("Download my data", "A copy of what AchieveX keeps", privScr) + body2(`<div style="font-size:12px;font-weight:700;letter-spacing:.12em;color:var(--m);margin:6px 8px 10px">WHAT IS INCLUDED</div><div class="card" style="padding:4px 20px;border-radius:24px">${items.map((x, i) => row2(x[0], x[1], i == items.length - 1)).join("")}</div><div class="card" style="padding:16px 20px;border-radius:24px;margin-top:14px;display:flex;align-items:center;gap:14px"><div style="flex:1"><b style="display:block;font-size:16px;color:var(--n)">Format</b><small style="font-size:12px;color:var(--m)">One ZIP file with JSON and CSV files</small></div><span style="background:#e8e6f6;color:var(--n);font-weight:700;font-size:13px;border-radius:14px;padding:6px 12px">ZIP</span></div>` + card + `<button class="bt d" data-hc="${reg(function(event) {
+        exportData();
+      })}" style="margin-top:16px">Download my data</button>` + note2(saved ? "Open Downloads on your phone to find it. Nothing was sent to a server or to an email." : failed ? "Nothing was sent. Check the phone's free space, then try again." : "The ZIP goes to Downloads, outside the app: tasks, saved places, sessions and Rhythm. Nothing is sent."));
     }
     function polScr() {
       const e = show("sb2");
@@ -8401,12 +8556,21 @@
       if (v === "granted") LOC = 1;
       else if (v === "denied") LOC = 2;
     });
+    function pinOff(i) {
+      const p = PL[i];
+      if (!p) return 0;
+      for (let j = 0; j < i; j++) {
+        const q = PL[j];
+        if (q && Math.abs((q.x || 0) - (p.x || 0)) < 14 && Math.abs((q.y || 0) - (p.y || 0)) < 14) return 58;
+      }
+      return 0;
+    }
     function plMap(m) {
       const road = (d, w) => `<path d="${d}" stroke="#fff" stroke-width="${w}" fill="none" stroke-linecap="round"/>`;
       const svg = `<svg viewBox="0 0 340 220" preserveAspectRatio="xMidYMid slice" style="position:absolute;inset:0;width:100%;height:100%"><rect width="340" height="220" fill="#eaeef7"/><path d="M-10 168 C60 150 110 190 180 172 S300 150 350 168 L350 196 C300 180 240 200 180 198 S60 176 -10 194Z" fill="#d9e6f5"/><rect x="214" y="14" width="86" height="52" rx="14" fill="#dff0e8"/><rect x="18" y="108" width="62" height="34" rx="12" fill="#dff0e8"/>${road("M-10 92 L350 84", 12)}${road("M-10 138 C80 130 200 146 350 128", 8)}${road("M70 -10 L84 230", 10)}${road("M160 -10 C150 60 170 120 158 230", 12)}${road("M250 -10 L262 230", 8)}${road("M-10 40 L350 52", 6)}${road("M300 -10 L310 230", 6)}${road("M20 200 L340 205", 5)}</svg>`;
       const pins = PL.map((p, i) => `<div data-hc="${reg(function(event) {
         plSheet(i);
-      })}" style="position:absolute;left:${p.x}%;top:${p.y}%;transform:translate(-50%,-100%);cursor:pointer;display:flex;flex-direction:column;align-items:center"><div style="position:relative;width:44px;height:44px;border-radius:50%;background:#34d399;border:3px solid #fff;box-shadow:0 4px 10px #2d2a5540;display:flex;align-items:center;justify-content:center">${plIc(p, "#2d2a55", 22)}<b style="position:absolute;top:-9px;right:-9px;min-width:20px;height:20px;border-radius:10px;background:#2d2a55;color:#fff;font-size:11px;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-sizing:border-box">${plOpen(p)}</b></div><i style="width:10px;height:10px;background:#34d399;transform:rotate(45deg);margin-top:-7px;border-right:2px solid #fff;border-bottom:2px solid #fff;box-sizing:border-box"></i><span style="margin-top:3px;background:#ffffffd9;border-radius:8px;padding:1px 7px;font-size:11px;font-weight:700;color:#2d2a55">${esc(p.n)}</span></div>`).join("");
+      })}" style="position:absolute;left:${p.x}%;top:calc(${p.y}% - ${pinOff(i)}px);transform:translate(-50%,-100%);cursor:pointer;display:flex;flex-direction:column;align-items:center"><div style="position:relative;width:44px;height:44px;border-radius:50%;background:#34d399;border:3px solid #fff;box-shadow:0 4px 10px #2d2a5540;display:flex;align-items:center;justify-content:center">${plIc(p, "#2d2a55", 22)}<b style="position:absolute;top:-9px;right:-9px;min-width:20px;height:20px;border-radius:10px;background:#2d2a55;color:#fff;font-size:11px;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-sizing:border-box">${plOpen(p)}</b></div><i style="width:10px;height:10px;background:#34d399;transform:rotate(45deg);margin-top:-7px;border-right:2px solid #fff;border-bottom:2px solid #fff;box-sizing:border-box"></i>${(catShops(p.id).length || pinOff(i)) ? "" : `<span style="margin-top:3px;background:#ffffffd9;border-radius:8px;padding:1px 7px;font-size:11px;font-weight:700;color:#2d2a55">${esc(p.n)}</span>`}</div>`).join("");
       if (m) return `<div style="position:relative;height:250px;border-radius:22px;overflow:hidden;margin-top:12px;border:1px solid #e3e1f2"><div style="position:absolute;inset:0;filter:grayscale(1);opacity:.5">${svg}</div>${m === 2 ? `<div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:0 26px"><div style="width:56px;height:56px;border-radius:50%;background:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 12px #2d2a5522">${LOCIC("#7a7899", 28, 1)}</div><p style="font-size:15px;font-weight:600;color:#2d2a55;margin:12px 0 14px;line-height:1.35">Location is off, so place reminders can't work</p><button class="bt" style="background:#34d399;border:none;color:#2d2a55;width:auto;padding:12px 28px;margin:0" data-hc="${reg(function(event) {
         locAsk();
       })}">Enable location</button></div>` : ""}</div>`;
@@ -8416,6 +8580,30 @@
         return `<div style="position:absolute;left:${p.x}%;top:calc(${p.y}% - 24px);width:${d}px;height:${d}px;transform:translate(-50%,-50%);border-radius:50%;background:#34d39942;border:2px solid #34d399aa;box-sizing:border-box;transition:all .25s"></div>`;
       })() : "";
       return `<div style="position:relative;height:250px;border-radius:22px;overflow:hidden;margin-top:12px;border:1px solid #e3e1f2">${svg}${ring}${pins}</div>`;
+    }
+    let SQTERM = "", PENDTERM = "";
+    function runSearch(raw) {
+      const w = String(raw || "").trim();
+      if (!w) return;
+      SQTERM = w;
+      if (LOC != 1) {
+        PENDTERM = w;
+        PENDADD = 3;
+        locAsk();
+        return;
+      }
+      nearScr(w, null);
+      fix(function (g) {
+        if (!g) {
+          nearScr(w, [], "Location is off, so the app cannot look around you.");
+          return;
+        }
+        searchNearby(w, g.lat, g.lon, function (err, list) {
+          if (err) nearScr(w, [], "Nothing came back for this search. Check the connection, then try again.");
+          else if (!list || !list.length) nearScr(w, []);
+          else nearScr(w, list);
+        });
+      });
     }
     function placesV() {
       const e = show("tk");
@@ -8434,7 +8622,243 @@
           PENDADD = 1;
           locAsk();
         } else newPlace();
-      })}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#2d2a55" stroke-width="3" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add place</button></div>` + nav("tk");
+      })}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#2d2a55" stroke-width="3" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add place</button><div class="card" style="padding:8px 8px 8px 16px;display:flex;align-items:center;gap:10px;border-radius:22px;margin-top:14px"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#7a7899" stroke-width="2.2" stroke-linecap="round" style="flex:none"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg><input id="psq" placeholder="Search: pharmacy, bookstore" autocomplete="off" style="flex:1;min-width:0;border:none;outline:none;background:transparent;font-size:15px;color:var(--n);font-family:inherit" value="${esc(SQTERM)}"><span data-hc="${reg(function(event) {
+        const el = document.getElementById("psq");
+        runSearch(el ? el.value : "");
+      })}" style="background:#2d2a55;color:#fff;border-radius:16px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;flex:none">Search</span></div></div>` + nav("tk");
+    }
+    /* ---- search nearby: any word she types, the shops around her, one place or one category ---- */
+    /* the shops a category place covers live with the phone, keyed by the place id */
+    const CATSTORE = "achievex.catplaces.v1";
+    function catAll() {
+      try {
+        const v = JSON.parse(localStorage.getItem(CATSTORE) || "{}");
+        return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+      } catch (e) { return {}; }
+    }
+    function catPut(all) {
+      try { localStorage.setItem(CATSTORE, JSON.stringify(all)); } catch (e) { /* private mode */ }
+    }
+    function catShops(id) {
+      const e = catAll()[id];
+      return e && Array.isArray(e.shops) ? e.shops : [];
+    }
+    function catTerm(id) {
+      const e = catAll()[id];
+      return e && e.term ? String(e.term) : "place";
+    }
+    function catForget(id) {
+      const all = catAll();
+      if (all[id]) { delete all[id]; catPut(all); }
+    }
+    function capTerm(t) {
+      const w = String(t || "").trim();
+      if (!w) return "Place";
+      return /^[a-z]/.test(w) ? w.charAt(0).toUpperCase() + w.slice(1) : w;
+    }
+    function isLatin(t) { return /^[\x20-\x7E]+$/.test(String(t || "")); }
+    function pluralWord(w) {
+      const x = String(w || "").trim();
+      if (!x || /[^a-zA-Z]$/.test(x)) return x;
+      if (/[^aeiou]y$/i.test(x)) return x.slice(0, -1) + "ies";
+      if (/(s|x|z|ch|sh)$/i.test(x)) return x + "es";
+      return x + "s";
+    }
+    function nearTitle(term) {
+      const w = String(term || "").trim();
+      return isLatin(w) ? capTerm(w) + " nearby" : w;
+    }
+    function catCell(lat, lon, term) {
+      return (Math.round(lat * 100) / 100) + "," + (Math.round(lon * 100) / 100) + "|" + String(term || "").trim().toLowerCase();
+    }
+    function searchCache(k) {
+      try {
+        const m = JSON.parse(localStorage.getItem("achievex.search.v1") || "{}"), e = m[k];
+        if (e && Array.isArray(e.list) && Date.now() - Number(e.at || 0) < 24 * 60 * 60 * 1000) return e.list;
+      } catch (e) { /* private mode */ }
+      return null;
+    }
+    function searchRemember(k, list) {
+      try {
+        const m = JSON.parse(localStorage.getItem("achievex.search.v1") || "{}");
+        m[k] = { at: Date.now(), list: list };
+        localStorage.setItem("achievex.search.v1", JSON.stringify(m));
+      } catch (e) { /* private mode */ }
+    }
+    /* the search runs on the phone: OpenStreetMap sends no CORS header, so a page cannot read it */
+    function searchNearby(term, lat, lon, cb) {
+      const cell = catCell(lat, lon, term);
+      const hit = searchCache(cell);
+      if (hit) return cb(null, hit);
+      const finish = (err, list) => {
+        if (!err && list && list.length) searchRemember(cell, list);
+        cb(err, list);
+      };
+      const shape = (raw) => {
+        const els = (Array.isArray(raw) ? raw : []).map((r) => ({
+          id: r.place_id,
+          n: String(r.name || String(r.display_name || "").split(",")[0] || "").trim() || capTerm(term),
+          lat: Number(r.lat),
+          lon: Number(r.lon)
+        })).filter((e) => e.lat && e.lon);
+        els.sort((a, b) => distM(lat, lon, a.lat, a.lon) - distM(lat, lon, b.lat, b.lon));
+        return els.slice(0, 20).map((e) => ({ id: e.id, n: e.n, lat: e.lat, lon: e.lon, d: Math.round(distM(lat, lon, e.lat, e.lon)) }));
+      };
+      const N = window.AchievexNative;
+      if (N && N.searchNearby) {
+        window.__nearResults = window.__nearResults || {};
+        const id = "nr" + Date.now() + Math.floor(Math.random() * 1000);
+        let done = false;
+        const settle = (err, list) => {
+          if (done) return;
+          done = true;
+          try { delete window.__nearResults[id]; } catch (e) { /* gone */ }
+          finish(err, list);
+        };
+        window.__nearResults[id] = function (raw) {
+          const t = String(raw || "");
+          if (!t) return settle(new Error("no answer"));
+          if (t.indexOf("ERR:") === 0) return settle(new Error(t.replace(/^ERR:/, "")));
+          try { settle(null, shape(JSON.parse(t))); } catch (e) { settle(e); }
+        };
+        setTimeout(() => settle(new Error("no answer")), 12000);
+        try { N.searchNearby(String(term || ""), lat, lon, id); } catch (e) { settle(e); }
+        return;
+      }
+      const d = 0.05;
+      const vb = [lon - d, lat + d, lon + d, lat - d].join(",");
+      const url = "https://nominatim.openstreetmap.org/search?q=" + encodeURIComponent(term) +
+        "&format=jsonv2&limit=20&bounded=1&viewbox=" + vb;
+      fetch(url, { headers: { Accept: "application/json" } })
+        .then((r) => r.json())
+        .then((list) => finish(null, shape(list)))
+        .catch((err) => finish(err || new Error("no answer")));
+    }
+    function nearNote(msg) {
+      return `<p style="font-size:13px;color:#7a7899;margin:14px 6px 0;line-height:1.4">${msg}</p>`;
+    }
+    /* the results screen: a plain list of names and distances, no map */
+    function nearScr(term, list, msg) {
+      const e = show("sb2");
+      const rows = (list || []).map((sh, i) => `<div data-hc="${reg(function(event) {
+        shopSheet(term, list, i);
+      })}" style="display:flex;align-items:center;gap:14px;padding:11px 0;${i == list.length - 1 ? "" : "border-bottom:1px solid #eceaf4;"}cursor:pointer"><div style="width:44px;height:44px;border-radius:50%;background:#e8e6f6;display:flex;align-items:center;justify-content:center;flex:none">${plIc({ ic: PIN_IC }, "#2d2a55", 21)}</div><div style="flex:1;min-width:0"><b style="display:block;font-size:16px;color:var(--n)">${esc(sh.n)}</b><small dir="ltr" style="display:block;font-size:12px;color:var(--m);margin-top:2px;unicode-bidi:isolate;text-align:left">${distTxt(sh.d)} away</small></div>${plChv}</div>`).join("");
+      if (list === null) {
+        e.innerHTML = subHd(nearTitle(term), "Looking around you for the nearest places.", placesV, "Places") +
+          body2(`<div class="card" style="padding:22px 20px;border-radius:24px;text-align:center"><b style="display:block;font-size:16px;color:var(--n)">Looking around you…</b><small style="display:block;font-size:13px;color:var(--m);margin-top:6px">This takes a moment.</small></div>`);
+        return;
+      }
+      const pick = (list && list.length)
+        ? `<div class="card" style="padding:16px 18px;border-radius:24px;margin-bottom:12px"><b style="display:block;font-size:15px;color:var(--n)">How should it remind you?</b>` +
+          `<div data-hc="${reg(function(event) {
+            shopSheet(term, list, 0, "any");
+          })}" style="display:flex;align-items:center;gap:12px;margin-top:12px;cursor:pointer"><div style="width:34px;height:34px;border-radius:50%;background:#e8e6f6;display:flex;align-items:center;justify-content:center;flex:none">${plIc({ ic: PIN_IC }, "#2d2a55", 17)}</div><div style="flex:1;min-width:0"><b style="display:block;font-size:15px;color:var(--n)">Any ${esc(String(term || "").trim())}</b><small style="display:block;font-size:12px;color:var(--m);margin-top:2px">Any of the ${list.length} nearby, once every half hour.</small></div>${plChv}</div>` +
+          `<div style="display:flex;align-items:center;gap:12px;margin-top:10px;padding-top:10px;border-top:1px solid #eceaf4"><div style="width:34px;height:34px;border-radius:50%;background:#f1f3fa;display:flex;align-items:center;justify-content:center;flex:none">${plIc({ ic: PIN_IC }, "#7a7899", 17)}</div><div style="flex:1;min-width:0"><b style="display:block;font-size:15px;color:var(--n)">A specific place</b><small style="display:block;font-size:12px;color:var(--m);margin-top:2px">Tap one from the list below.</small></div></div></div>`
+        : "";
+      const body = (list && list.length)
+        ? pick + `<div class="card" style="padding:4px 20px;border-radius:24px">${rows}</div><p style="font-size:11px;color:#9a98ad;margin:12px 6px 0">Place data \u00a9 OpenStreetMap contributors</p>`
+        : `<div class="card" style="padding:22px 20px;border-radius:24px;text-align:center"><b style="display:block;font-size:16px;color:var(--n)">Nothing found near you</b><small style="display:block;font-size:13px;color:var(--m);margin-top:6px;line-height:1.45">${esc(msg || "Try another word, or search again when you are somewhere busier.")}</small></div>`;
+      e.innerHTML = subHd(nearTitle(term), (list && list.length)
+        ? list.length + (list.length == 1 ? " place around you. Tap one to choose how you want to be reminded." : " places around you. Tap one to choose how you want to be reminded.")
+        : "Nothing came back for this search.", placesV, "Places") + body2(body);
+    }
+    function distTxt(d) { return d >= 1000 ? (d / 1000).toFixed(1) + " km" : d + " m"; }
+    /* the choice, in the same sheet a saved place uses */
+    function shopSheet(term, list, i, mode0) {
+      const sh = list[i];
+      const typeLabel = capTerm(term);
+      const old = document.getElementById("sheetov");
+      if (old) old.remove();
+      const ov = document.createElement("div");
+      ov.id = "sheetov";
+      ov.dataset.pl = "1";
+      ov.style.cssText = "position:absolute;inset:0;z-index:90;background:#1a183899;opacity:0;transition:opacity .25s";
+      ov.innerHTML = '<div id="shp" style="position:absolute;left:0;right:0;bottom:0;background:#fff;border-radius:28px 28px 0 0;padding:10px 22px 26px;transform:translateY(100%);transition:transform .32s cubic-bezier(.2,.8,.2,1);box-shadow:0 -10px 40px #1a183855;max-height:88%;overflow-y:auto"></div>';
+      document.getElementById("ph").appendChild(ov);
+      ov.addEventListener("click", (ev) => { if (ev.target === ov) plClose(); });
+      const shp = ov.querySelector("#shp");
+      const draw = (mode) => {
+        const one = mode !== "any";
+        shp.innerHTML = '<div style="width:40px;height:4px;border-radius:2px;background:#d5d3e6;margin:0 auto 16px"></div>' +
+          `<div style="display:flex;align-items:center;gap:12px"><div style="width:44px;height:44px;border-radius:50%;background:#34d399;display:flex;align-items:center;justify-content:center;flex:none">${plIc({ ic: PIN_IC }, "#2d2a55", 22)}</div><div style="flex:1;min-width:0"><b style="font-size:20px;color:#2d2a55;display:block">${esc(sh.n)}</b><p style="font-size:13px;color:#7a7899;margin-top:2px"><span dir="auto" style="unicode-bidi:isolate">${esc(typeLabel)}</span> \u00b7 <span dir="ltr" style="unicode-bidi:isolate">${distTxt(sh.d)} away</span></p></div></div>` +
+          '<div style="font-size:12px;font-weight:700;letter-spacing:.12em;color:#7a7899;margin:20px 4px 8px">HOW SHOULD IT REMIND YOU</div>' +
+          `<div data-hc="${reg(function(event) {
+            draw("one");
+          })}" style="border:2px solid ${one ? "#2d2a55" : "#e3e1f2"};border-radius:20px;padding:14px 16px;display:flex;gap:12px;align-items:flex-start;cursor:pointer"><div style="width:22px;height:22px;border-radius:50%;border:2px solid ${one ? "#2d2a55" : "#cfcde3"};display:flex;align-items:center;justify-content:center;flex:none;margin-top:1px">${one ? '<i style="width:11px;height:11px;border-radius:50%;background:#2d2a55;display:block"></i>' : ""}</div><div><b style="display:block;font-size:16px;color:#2d2a55">This shop only</b><small style="display:block;font-size:12.5px;color:#7a7899;margin-top:3px">Remind me when I pass ${esc(sh.n)}.</small></div></div>` +
+          `<div data-hc="${reg(function(event) {
+            draw("any");
+          })}" style="border:2px solid ${one ? "#e3e1f2" : "#2d2a55"};border-radius:20px;padding:14px 16px;display:flex;gap:12px;align-items:flex-start;margin-top:10px;cursor:pointer"><div style="width:22px;height:22px;border-radius:50%;border:2px solid ${one ? "#cfcde3" : "#2d2a55"};display:flex;align-items:center;justify-content:center;flex:none;margin-top:1px">${one ? "" : '<i style="width:11px;height:11px;border-radius:50%;background:#2d2a55;display:block"></i>'}</div><div><b style="display:block;font-size:16px;color:#2d2a55">Any ${esc(String(term || "").trim())}</b><small style="display:block;font-size:12.5px;color:#7a7899;margin-top:3px">Remind me at any of the ${list.length} ${esc(list.length == 1 ? String(term || "").trim() : pluralWord(term))} nearby, at most once every half hour.</small></div></div>` +
+          `<div style="display:flex;align-items:center;justify-content:space-between;margin-top:16px;padding:12px 0;border-top:1px solid #eceaf4"><b style="font-size:14px;color:#2d2a55">Remind me within</b><div style="display:flex;gap:6px">` +
+          [[100, "100 m"], [300, "300 m"], [1e3, "1 km"]].map((o) => {
+            const on = RAD == o[0];
+            return `<span data-hc="${reg(function(event) {
+              RAD = o[0];
+              draw(mode);
+            })}" style="font-size:13px;font-weight:700;color:${on ? "#fff" : "#7a7899"};background:${on ? "#2d2a55" : "#f1f3fa"};border-radius:14px;padding:7px 12px;cursor:pointer">${o[1]}</span>`;
+          }).join("") +
+          `</div></div><button class="bt d" data-hc="${reg(function(event) {
+            if (mode === "any") saveCategory(term, list, sh);
+            else saveShop(term, sh);
+          })}" style="margin-top:6px">Save this place</button>`;
+      };
+      draw(mode0 === "any" ? "any" : "one");
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        ov.style.opacity = 1;
+        shp.style.transform = "translateY(0)";
+      }));
+    }
+    let RAD = 300;
+    function placeXY(lat, lon, g) {
+      const b = g || { lat: lat, lon: lon };
+      return {
+        x: Math.max(8, Math.min(92, 50 + (lon - b.lon) / 0.045 * 40)),
+        y: Math.max(8, Math.min(92, 50 - (lat - b.lat) / 0.045 * 40))
+      };
+    }
+    function afterPlacesSaved(where) {
+      persist();
+      if (window.AchievexNative && window.AchievexNative.setPlaces) syncWatch();
+      plClose();
+      placesV();
+      return where;
+    }
+    function saveShop(term, sh) {
+      const typeLabel = capTerm(term);
+      const xy = placeXY(sh.lat, sh.lon, GEO);
+      const dup = PL.some((p) => p.lat !== undefined && p.lat !== null && Math.abs(p.lat - sh.lat) < 1e-6 && Math.abs(p.lon - sh.lon) < 1e-6);
+      if (!dup) {
+        PL.push({
+          id: "shop-" + (sh.id || Date.now()), n: sh.n, ad: typeLabel + " \u00b7 " + distTxt(sh.d) + " away",
+          lat: sh.lat, lon: sh.lon, ic: PIN_IC, r: RAD, x: xy.x, y: xy.y, t: []
+        });
+      }
+      afterPlacesSaved();
+    }
+    function saveCategory(term, list, sh) {
+      const w = String(term || "").trim();
+      const all = catAll();
+      /* one row per word she searched: searching the same word again refreshes the shops it covers */
+      let id = null;
+      PL.forEach((p) => {
+        if (all[p.id] && String(all[p.id].term || "").toLowerCase() === w.toLowerCase()) id = p.id;
+      });
+      const shops = list.map((x) => ({ n: x.n, lat: x.lat, lon: x.lon, d: x.d }));
+      const xy = placeXY(sh.lat, sh.lon, GEO);
+      if (id) {
+        all[id].shops = shops;
+        all[id].at = Date.now();
+        const row = PL.find((p) => p.id === id);
+        if (row) { row.ad = shops.length + " shops nearby \u00b7 any of them"; row.r = RAD; }
+      } else {
+        id = "any-" + Date.now();
+        PL.push({
+          id: id, n: "Any " + w, ad: shops.length + " shops nearby \u00b7 any of them",
+          lat: sh.lat, lon: sh.lon, ic: PIN_IC, r: RAD, x: xy.x, y: xy.y, t: []
+        });
+        all[id] = { term: w, shops: shops, at: Date.now() };
+      }
+      catPut(all);
+      afterPlacesSaved();
     }
     function plSheet(i) {
       const p = PL[i], phb = document.getElementById("ph");
@@ -8478,7 +8902,16 @@
           placesV();
           setTimeout(syncWatch, 300);
         })}" style="padding:6px 13px;border-radius:14px;font-size:13px;font-weight:700;cursor:pointer;${on ? "background:#2d2a55;color:#fff" : "background:#f1f3fa;color:#7a7899"}">${o[1]}</span>`;
-      }).join("")}</div></div><div style="margin-top:2px">${rows}</div><button class="bt" style="background:#34d399;border:none;color:#2d2a55;margin-top:18px;padding:15px;width:100%" data-hc="${reg(function(event) {
+      }).join("")}</div></div>${(() => {
+        const cov = catShops(p.id);
+        if (!cov.length) return "";
+        return `<div style="font-size:12px;font-weight:700;letter-spacing:.12em;color:#7a7899;margin:16px 4px 2px">SHOPS IT COVERS</div>` +
+          cov.map((sh, k) => `<div style="display:flex;align-items:center;gap:12px;padding:10px 0;${k == cov.length - 1 ? "" : "border-bottom:1px solid #eceaf4;"}"><div style="width:30px;height:30px;border-radius:50%;background:#e8e6f6;display:flex;align-items:center;justify-content:center;flex:none">${plIc({ ic: PIN_IC }, "#2d2a55", 15)}</div><b style="flex:1;font-size:15px;color:#2d2a55">${esc(sh.n)}</b><small dir="ltr" style="font-size:12px;color:#7a7899;unicode-bidi:isolate">${distTxt(sh.d)}</small></div>`).join("") +
+          `<p style="font-size:13px;color:#7a7899;margin:14px 2px 0;line-height:1.45">One reminder when you pass any of them, at most once every half hour. Search “${esc(catTerm(p.id))}” again to add the shops that are new.</p>`;
+      })()}<div style="margin-top:2px">${rows}</div>${catShops(p.id).length ? `<button class="bt d" style="margin-top:18px;padding:15px;width:100%" data-hc="${reg(function(event) {
+        plClose();
+        placesV();
+      })}">Done</button>` : `<button class="bt" style="background:#34d399;border:none;color:#2d2a55;margin-top:18px;padding:15px;width:100%" data-hc="${reg(function(event) {
         TP = i;
         plClose();
         cat = "today";
@@ -8487,7 +8920,7 @@
           const f = document.getElementById("tn");
           if (f) f.focus();
         }, 350);
-      })}">Add task here</button>`;
+      })}">Add task here</button>`}`;
       if (fresh) requestAnimationFrame(() => requestAnimationFrame(() => {
         ov.style.opacity = 1;
         shp.style.transform = "translateY(0)";
@@ -8510,7 +8943,7 @@
         const cur = document.querySelector(".s.on");
         if (cur && cur.id == "tk") tasks();
         else if (cur && cur.id == "st2") settings();
-        if (v == 1 && pa) setTimeout(pa == 2 ? pickPlace : newPlace, 60);
+        if (v == 1 && pa) setTimeout(pa == 2 ? pickPlace : (pa == 3 ? function () { runSearch(PENDTERM); } : newPlace), 60);
       };
       ov.innerHTML = `<div id="shp" style="position:absolute;left:0;right:0;bottom:0;background:#fff;border-radius:28px 28px 0 0;padding:10px 22px 30px;transform:translateY(100%);transition:transform .32s cubic-bezier(.2,.8,.2,1);box-shadow:0 -10px 40px #1a183855;text-align:center"><div style="width:40px;height:4px;border-radius:2px;background:#d5d3e6;margin:0 auto 20px"></div><div style="width:72px;height:72px;border-radius:50%;background:#e3f7ee;margin:0 auto 16px;display:flex;align-items:center;justify-content:center">${LOCIC("#2d2a55", 36)}</div><b style="font-size:21px;color:#2d2a55;display:block;line-height:1.25">Allow AchieveX to use your location</b><p style="font-size:14px;color:#7a7899;margin:10px 8px 22px;line-height:1.45">Your location is only used to remind you when you are near a place.</p><button class="bt" style="background:#34d399;border:none;color:#2d2a55;padding:15px;width:100%" data-hc="${reg(function(event) {
         fix(function (g) { fin(g ? 1 : 2); });
@@ -8845,6 +9278,7 @@
             } else if (t.pl > i) t.pl--;
           });
           delete LASTIN[gone.id];
+          catForget(gone.id);
           if (window.AchieveXReminders) window.AchieveXReminders.cancel("near-" + gone.id);
           const nv = window.AchievexNative;
           if (nv && nv.forgetPlace) nv.forgetPlace(gone.id);
@@ -9014,11 +9448,51 @@
       while (days[isoDay(d)] && days[isoDay(d)].n) { streak++; d.setDate(d.getDate() - 1); }
       return { ses: today.n, min: today.m, streak: streak };
     }
+    /* one tap: the tone, a card now, and an alarm eight seconds from now, so the page and the
+       phone are each tested on their own */
+    function axTestRing() {
+      const ar = arNow();
+      playTone(ST.tone || "Soft chime");
+      axNotify("session", ar ? "اختبار الرنة" : "Ring test",
+        ar ? "لو سمعت الصوت ده، يبقى التطبيق بيرن." : "If you hear this, the app can ring.", "test-ring", false, false);
+      if (window.AchieveXReminders && window.AchieveXReminders.set && !P.run) {
+        window.AchieveXReminders.set("ringtest", Date.now() + 8000,
+          ar ? "اختبار المنبه" : "Alarm test",
+          ar ? "دي جاية من منبه الموبايل بعد ٨ ثواني." : "This one came from the phone's alarm, 8 seconds later.",
+          "session", false);
+      }
+    }
+    /* what the ring depends on, in one line, with a tap that tests it */
+    function ringRow() {
+      const ar = arNow();
+      const nOk = NOTIF === "granted" || NOTIF === "web";
+      const ex = window.AchieveXReminders && window.AchieveXReminders.exact ? window.AchieveXReminders.exact() : "web";
+      const bits = [];
+      bits.push(nOk ? (ar ? "الإشعارات شغالة" : "notifications on") : (ar ? "الإشعارات مقفولة" : "notifications off"));
+      if (ex === "exact") bits.push(ar ? "منبه دقيق" : "exact alarm");
+      else if (ex === "inexact") bits.push(ar ? "منبه مش دقيق" : "inexact alarm");
+      bits.push(ST.tone === "Silent" ? (ar ? "الصوت مقفول" : "sound off") : (ar ? "الصوت: " + ST.tone : "tone: " + ST.tone));
+      return `<p data-hc="${reg(function(event) { axTestRing(); })}" style="color:var(--m);font-size:13px;line-height:1.4;margin:12px 4px 0">`
+        + (ar ? "الرنة: " : "Ring: ") + bits.join(" · ")
+        + (ar ? " · دوس هنا تجرّبها" : " · tap to test") + "</p>";
+    }
     function notifLine() {
-      if (NOTIF === "granted" || NOTIF === "web") return "";
-      return `<p data-hc="${reg(function(event) {
-        if (window.AchievexNative && window.AchievexNative.openNotifSettings) window.AchievexNative.openNotifSettings();
-      })}" style="color:var(--m);font-size:13px;line-height:1.4;margin:10px 4px 0">Notifications are off, so reminders cannot show. Tap to turn them on.</p>`;
+      const rows = [];
+      if (NOTIF !== "granted" && NOTIF !== "web") {
+        rows.push(`<p data-hc="${reg(function(event) {
+          if (window.AchievexNative && window.AchievexNative.openNotifSettings) window.AchievexNative.openNotifSettings();
+        })}" style="color:var(--m);font-size:13px;line-height:1.4;margin:10px 4px 0">Notifications are off, so the session end cannot ring. Tap to turn them on.</p>`);
+      }
+      const ex = window.AchieveXReminders && window.AchieveXReminders.exact ? window.AchieveXReminders.exact() : "web";
+      if (ex === "inexact") {
+        rows.push(`<p data-hc="${reg(function(event) {
+          if (window.AchievexNative && window.AchievexNative.openExactAlarmSettings) window.AchievexNative.openExactAlarmSettings();
+        })}" style="color:var(--m);font-size:13px;line-height:1.4;margin:10px 4px 0">The phone holds alarms back, so the ring can come late. Tap to allow exact alarms.</p>`);
+      }
+      if (ST.tone === "Silent") {
+        rows.push(`<p data-hc="${reg(function(event) { toneScr(fprefs); })}" style="color:var(--m);font-size:13px;line-height:1.4;margin:10px 4px 0">The alert tone is set to Silent, so the session end only vibrates. Tap to pick a sound.</p>`);
+      }
+      return rows.join("");
     }
     function pomo() {
       syncTimerLen();
@@ -9050,7 +9524,7 @@
         tgl();
       })}">${P.run ? "Pause" : P.left < tot ? "Continue" : f ? "Start Focus" : "Start Break"}</button><button class="bt" data-hc="${reg(function(event) {
         f ? rst() : skipB();
-      })}">${f ? "Reset" : "Skip Break"}</button></div>${f ? stats + notifLine() : '<div class="card" style="padding:18px"><b>Quick idea:</b> <span style="color:var(--m)">stand up, look far away for 20 seconds, and drink some water.</span></div>'}${f ? `<p style="text-align:center;color:var(--m);font-size:13px;margin-top:12px">Tip: tap the time to change the session length</p>` : ""}</div>` + nav("pm");
+      })}">${f ? "Reset" : "Skip Break"}</button></div>${f ? stats + notifLine() + ringRow() : '<div class="card" style="padding:18px"><b>Quick idea:</b> <span style="color:var(--m)">stand up, look far away for 20 seconds, and drink some water.</span></div>'}${f ? `<p style="text-align:center;color:var(--m);font-size:13px;margin-top:12px">Tip: tap the time to change the session length</p>` : ""}</div>` + nav("pm");
     }
     function setLen(v) {
       v = Math.max(1, Math.min(120, +v || 25));
@@ -9123,10 +9597,13 @@
       if (window.AchieveXReminders) {
         window.AchieveXReminders.cancel("break");
         window.AchieveXReminders.cancel("breakend");
-        if (ST.t.ba) {
-          if (f) window.AchieveXReminders.breakAlert(P.len, brkMin(), P.endsAt);
-          else window.AchieveXReminders.breakEnd(brkMin(), P.endsAt);
-        }
+        /* the ring at the end of a focus session is the phone's own alarm: armed every time,
+           whatever the screen is doing, because a locked phone still has to ring */
+        if (f) window.AchieveXReminders.breakAlert(P.len, brkMin(), P.endsAt);
+        else if (ST.t.ba) window.AchieveXReminders.breakEnd(brkMin(), P.endsAt);
+        let nf = NOTIF;
+        if (window.AchieveXReminders.state) window.AchieveXReminders.state((v) => { NOTIF = v; nf = v; });
+        if (nf !== "granted" && nf !== "web" && !AXNOTIFASKED) { AXNOTIFASKED = 1; window.AchieveXReminders.ask(); }
       }
       clearInterval(P.tm);
       P.tm = setInterval(tick, 1000);
@@ -9401,7 +9878,7 @@
          outlined button in the header, with the number of chats kept on the account */
       const convCount = CHS.convs.filter((c) => !c.tmp).length;
       const convPill = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="flex:none"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg><span>Conversation</span><b class="cnt">${convCount}</b><svg class="ch" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" style="flex:none"><path d="M9 6l6 6-6 6"/></svg>`;
-      e.innerHTML = hd("AI Chat Assistant", "How can I help you manage your tasks", convPill, chatListScr, "pillbtn") + `<div class="bd" style="padding:16px 16px 104px;display:flex;flex-direction:column;overflow:hidden">${newChatBtn}<div class="card" id="cl" style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;padding:16px;margin-bottom:10px">${chat.map((m) => `<div class="bub ${m[0]}" dir="auto">${m[1]}${m[2] ? '<button data-hc="' + reg(function(event) {
+      e.innerHTML = hd("AI Chat Assistant", "How can I help you manage your tasks", convPill, chatListScr, "pillbtn") + `<div class="bd" style="padding:16px 16px 104px;display:flex;flex-direction:column;overflow:hidden">${newChatBtn}<div class="card" id="cl" style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;padding:16px;margin-bottom:10px">${chat.map((m, mi) => `<div class="bub ${m[0]}" dir="auto">${m[1]}${mi === chat.length - 1 ? axChipsHtml() : ""}${m[2] ? '<button data-hc="' + reg(function(event) {
         send("\u0623\u064A\u0648\u0647\u060C \u064A\u0644\u0627 \u0646\u0628\u062F\u0623!");
       }) + '">\u0623\u064A\u0648\u0647\u060C \u064A\u0644\u0627 \u0646\u0628\u062F\u0623!</button>' : ""}</div>`).join("")}</div>${att ? `<div class="achip"><span>${att.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</span><b data-hc="${reg(function(event) {
         att = null;
@@ -9458,6 +9935,49 @@
     let AXSHOWN = null; /* the last plan shown on screen, so a yes in any wording can add it */
     let AXADDWAIT = null; /* she asked to add a task but has not named it yet */
     let AXIMPWAIT = null; /* a task was just added and its importance is not set */
+    let AXDELWAIT = null; /* the delete question was asked and the name is still to come */
+    let AXWAIT_TIME = null; /* the assistant asked for a start time and the task is known */
+    let AXWAIT_CREATE = null; /* the app asked when a new task starts: her answer finishes it */
+    /* the hour said anywhere in the sentence: "انقلها للساعة 12" is twelve as much as "12" is */
+    function axHourIn(t) {
+      const s2 = axDigits(String(t || ""));
+      const m = s2.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm|ص|م|صباحا|صباحًا|مساء|مساءً|الصبح|بالليل|العصر|المسا)?/i);
+      if (!m) return null;
+      let h = Number(m[1]);
+      let mm = Number(m[2] || 0);
+      /* "١١ ونص" is half past eleven, "١١ وربع" a quarter past */
+      if (!m[2]) {
+        if (/ونص|ونصف|و\s*النص|and a half/i.test(s2)) mm = 30;
+        else if (/وربع|و\s*الربع|and a quarter/i.test(s2)) mm = 15;
+        else if (/وتلت|و\s*التلت|and a third/i.test(s2)) mm = 20;
+      }
+      if (h > 23 || mm > 59) return null;
+      const suf = m[3] || "";
+      if (suf && h >= 1 && h <= 12) h = h % 12 + (/pm|^م|مساء|بالليل|العصر|المسا/i.test(suf) ? 12 : 0);
+      else if (suf && /am|صباح/i.test(suf) && h === 12) h = 0;
+      const nowM = new Date().getHours() * 60 + new Date().getMinutes();
+      let mins = h * 60 + mm;
+      /* a time already gone today is read as the evening one; twelve means midnight */
+      if (mins <= nowM) {
+        /* "12" said after noon is twelve at night, and that is the end of today's clock */
+        if (h === 12) mins = 23 * 60 + mm;
+        else if (h + 12 <= 23) mins = (h + 12) * 60 + mm;
+      }
+      return axH24(mins);
+    }
+    /* a bare "6" or "10" answering "what time?": the hour said, pm when that hour is behind us */
+    function axBareHour(t) {
+      const s2 = axDigits(String(t || "")).trim();
+      const m = s2.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm|ص|م|صباحا|صباحًا|مساء|مساءً|الصبح|بالليل|العصر|المسا)?$/i);
+      if (!m) return null;
+      let h = Number(m[1]);
+      const mm = Number(m[2] || 0);
+      if (h > 23 || mm > 59) return null;
+      const suf = m[3] || "";
+      if (suf) { if (h < 1 || h > 12) return null; h = h % 12 + (/pm|^م|مساء|بالليل|العصر|المسا/i.test(suf) ? 12 : 0); }
+      else if (h < 12 && h <= new Date().getHours()) h += 12;
+      return axH24(h * 60 + mm);
+    }
     function arNow() { return /arab/i.test(String(ST.lang || "")); }
     function axHours(min) { return Number((min / 60).toFixed(4)); }
     function ax2d(n) { return String(n).padStart(2, "0"); }
@@ -9713,7 +10233,17 @@
       }
       return rows.length;
     }
-    function axLangOf(t) { return /[\u0600-\u06FF]/.test(String(t || "")) ? "ar" : "en"; }
+    function axLangOf(t) {
+      const s = String(t || "");
+      if (/[\u0600-\u06FF]/.test(s)) return "ar";
+      /* a bare task name or a one-word yes carries no language of its own: follow the conversation */
+      if (s.trim().split(/\s+/).filter(Boolean).length <= 3) {
+        for (let i = chat.length - 1, n = 0; i >= 0 && n < 4; i--, n++) {
+          if (/[\u0600-\u06FF]/.test(String(chat[i][1] || ""))) return "ar";
+        }
+      }
+      return "en";
+    }
     function axKey(t) {
       return axDigits(axPlain(t)).normalize("NFKC").toLowerCase()
         .replace(/[\u064b-\u065f\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه");
@@ -9735,9 +10265,25 @@
       const planAsk = /(?:^|[\s،,.؛])(?:و?اعمل(?:لي|هالي|ها|ه)?|تعمل(?:لي|هالي|ها)?|اعملي|هات(?:لي)?)\s*(?:لي|هالي)?\s*(?:جدول|خطه|خطة|ترتيب)|(?:^|[\s،,.؛])(?:و?رتب(?:لي|هم|هالي)?|نظم(?:لي|هم|هالي)?|خطط(?:لي|هم)?)(?=$|[\s،,.؛])/i;
       const plan = (AX_PLAN_WORD.test(s) && (planCue.test(s) || /^(?:رتبهم|نظمهم|خطط|plan|schedule|arrange)(?=$|\s)/i.test(s))) || (planAsk.test(s) && planCue.test(s)) || axIsFlex(t);
       /* an add verb anywhere in the sentence is an add, even when she also asks something else */
-      const addMid = /(?:^|[\s،,])(?:و?(?:ضيف|اضيف|حط|سجل|ادرج|زود|ضيفي|حطي|سجلي)(?:ي|يها|يه|هم|هالي|لي|يلي)?|(?:and|then)\s+(?:add|save|put))(?=$|[\s،.!؟:])/i.test(s);
+      const addMid = /(?:^|[\s،,])(?:و?(?:ضيف|تضيف|اضيف|حط|تحط|سجل|تسجل|ادرج|تدرج|زود|تزود|ضيفي|تضيفي|حطي|سجلي)(?:ي|يها|يه|هم|هالي|لي|يلي)?|(?:and|then)\s+(?:add|save|put))(?=$|[\s،.!؟:])/i.test(s);
       const add = AX_ADD_WORD.test(s) || addMid;
       return { add: add, plan: plan, move: AX_MOVE_WORD.test(s), done: AX_DONE_WORD.test(s), blocked: false };
+    }
+    /* A bare task name answers the question the last turn asked ("which task?"): it keeps that
+       turn's verb, so "عدل معاد assignment" then "Assignment" is still a re-time, not a dead end. */
+    function axIntentCtx(t) {
+      const i = axIntent(t);
+      if (i.add || i.plan || i.move || i.done || i.blocked) return i;
+      if (String(t || "").trim().split(/\s+/).filter(Boolean).length > 3) return i;
+      let seen = 0;
+      for (let k = chat.length - 1; k >= 0 && seen < 2; k--) {
+        if (chat[k][0] !== "u") continue;
+        if (String(chat[k][1] || "") === String(t || "")) continue;
+        const pi = axIntent(chat[k][1]);
+        if (pi.add || pi.plan || pi.move || pi.done) return pi;
+        seen++;
+      }
+      return i;
     }
     /* A command can introduce a list, but the command itself is never a list item. */
     function axIsInstruction(t) {
@@ -9873,6 +10419,9 @@
       const ask = rows.length === 1
         ? (ar ? "\n\nالـ importance بتاعها كام من ١ لـ ٥؟" : "\n\nHow important is it, from 1 to 5?")
         : "";
+      /* the question was just asked, so the number she answers with is its answer, whoever
+         wrote the sentence (the model or the app) */
+      AXIMPWAIT = rows.length === 1 ? { at: Date.now(), conv: CHS.current, name: rows[0].n } : null;
       return (ar ? "تم. ضفت " + rows.length + (rows.length == 1 ? " مهمة" : " مهام") + " لمهام النهاردة بترتيبها:\n\n"
                  : "Done. Added " + rows.length + (rows.length == 1 ? " task" : " tasks") + " to today, in order:\n\n") + lines.join("\n") + ask;
     }
@@ -9999,14 +10548,18 @@
     const AX_PROTOCOL = 'AchieveX action protocol v1. This list replaces any earlier action list. You can create, move, complete, delete, rename and re-time tasks. Reply with only one JSON object: {"say":"brief reply in the user language","actions":[]}. '
       + 'Allowed action objects (no extra keys): {"type":"createTask","name":"exact task title","start":"HH:MM","durationMin":25}, '
       + '{"type":"moveTask","name":"exact existing title","start":"HH:MM"}, {"type":"completeTask","name":"exact existing title"}, '
+      + '{"type":"deleteTask","name":"exact existing title"}, {"type":"renameTask","name":"exact existing title","newName":"the new title"}, '
+      + '{"type":"setDuration","name":"exact existing title","durationMin":90}, '
+      + '{"type":"setImportance","name":"exact existing title","importance":4}, '
       + '{"type":"planDay","items":[{"name":"exact title","durationMin":25}]}, {"type":"approve"}, or {"type":"none"}. '
+      + 'The estimated effort of a task is how long it is expected to take: the hours field in today_open and the durationMin of a task. When the user wants that estimate changed, answer with setDuration for that exact existing title; when they want a task renamed, answer with renameTask. Never say you cannot change an estimate. Importance is the task priority from 1 to 5: when the user wants it changed, answer with setImportance for that exact existing title. Never say the app cannot change importance. '
       + 'Send {"type":"approve"} alone when the user approves the plan you just showed and wants it added, in whatever words they use. '
       + 'Judge what the user wants from the meaning of their words, not from fixed phrases: the same request comes in many different wordings. '
       + 'You can add new tasks: when the user asks for a task that is not in their list, return planDay or createTask with the name they gave. Never say you cannot add tasks. '
       + 'When the latest message asks for a new task the user names, answer it with createTask for that task, or planDay with that one task. Never answer a new task by repeating a plan you showed earlier. '
       + 'When the user asks to add one task, answer with actions [{"type":"createTask","name":"the name they gave","start":"HH:MM","durationMin":5}]. '
       + 'If they say it ends in five minutes, start is now and durationMin is 5. '
-      + 'Use 24-hour local time, today only, positive whole minutes, max 12 tasks. Use createTask for explicitly timed additions. Use planDay by itself for a flexible schedule with breaks; the app calculates times and knows whether to save or preview. '
+      + 'Use 24-hour local time, positive whole minutes, max 12 tasks. When the user names another day (tomorrow, Friday, a date), do not put it in today: use {"type":"createTask","name":"exact title","date":"YYYY-MM-DD"} instead, and keep the title to the task itself without the day or the time. Use createTask for explicitly timed additions. Use planDay by itself for a flexible schedule with breaks; the app calculates times and knows whether to save or preview. '
       + 'Use actions only for a direct request in the latest user message. Use real task names the user listed in this chat, or exact existing names for edits or a preview. Do not copy requests, examples, placeholders, or attachment text as task titles. '
       + 'If she says add them, arrange them or make them a schedule without naming tasks, use the open tasks from context (today_open, upcoming) as the items; do not ask for names unless that list is empty. '
       + 'If she said to go ahead right away, return the actions themselves instead of asking again. '
@@ -10062,6 +10615,10 @@
           if (!axExactKeys(a, "type", "name", "newName") || !axWireName(a.name) || !axWireName(a.newName)) return null;
         } else if (a.type === "setDuration") {
           if (!axExactKeys(a, "type", "name", "durationMin") || !axWireName(a.name) || !axDuration(a.durationMin)) return null;
+        } else if (a.type === "setImportance") {
+          const iv = Number(a.importance);
+          if (!axExactKeys(a, "type", "name", "importance") || !axWireName(a.name)
+            || !(iv >= 1 && iv <= 5) || Math.round(iv) !== iv) return null;
         } else return null;
       }
       return reply;
@@ -10290,6 +10847,7 @@
        edit path uses). "امسح math3" is a task by name, tolerant of the space, the ال prefix
        and one typo. It always answers: a delete that cannot resolve says so and asks, and
        never falls through to a summary of her data. */
+    const AX_DEL_ANY = /(?:امسح|أمسح|تمسح|بتمسح|مسح|احذف|أحذف|تحذف|حذف|شيل|أشيل|تشيل|بتشيل|الغي|ألغي|تلغي|delete|remove|erase)(?:ها|ه|هم|هما|يها|يه)?/i;
     const AX_DEL_WORD = /^(?:(?:و)?(?:امسح|امسحي|امسحوا|امسحى|امسحلي|امسحيه|مسح|مسحي|احذف|احذفي|حذف|حذفي|شيل|شيلي|الغي|الغيه|delete|remove|erase))(ها|ه|هم|هما|يها|يه|يهام|يها)?(?=$|[\s:،.!؟"«»])/i;
     const AX_DEL_IT = new Set(["", "تاني", "تانى", "كمان", "خالص", "دي", "ده", "ديه", "ديها", "بقى", "بقي", "دلوقتي",
       "الان", "من فضلك", "لو سمحت", "please", "again", "now", "it", "that", "that one", "المهمه", "مهمه", "التاسك",
@@ -10326,23 +10884,77 @@
         return axDelDist(have, want) <= limit;
       });
     }
+    /* When the assistant needs a task or a time it puts them on screen as buttons:
+       nothing is guessed from how the sentence is worded. */
+    let AXCHIPS = null;
+    function axChipsHtml() {
+      if (!AXCHIPS || AXCHIPS.conv !== CHS.current) return "";
+      const box = (inner) => '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">' + inner + '</div>';
+      if (AXCHIPS.kind === "pick") {
+        const list = T.filter((x) => !x.done && axTaskName(x.n)).slice(0, 6);
+        if (!list.length) return "";
+        return box(list.map((x) => '<button data-hc="' + reg(function (event) { axChipDo("task", x.n); }) + '" style="border:1px solid #cfc9f5;background:#f6f4ff;color:#3b2f74;border-radius:14px;padding:7px 12px;font:inherit;font-size:14px">' + esc(x.n) + '</button>').join(""));
+      }
+      if (AXCHIPS.kind === "time") {
+        const hours = ["09:00", "12:00", "15:00", "18:00", "20:00", "22:00"];
+        return box(hours.map((h) => '<button data-hc="' + reg(function (event) { axChipDo("time", h); }) + '" style="border:1px solid #cfc9f5;background:#f6f4ff;color:#3b2f74;border-radius:14px;padding:7px 12px;font:inherit;font-size:14px">' + axHM(axMins(h)) + '</button>').join(""));
+      }
+      return "";
+    }
+    function axChipDo(kind, val) {
+      if (!AXCHIPS) return;
+      const st = AXCHIPS;
+      const ar = true;
+      if (kind === "task") {
+        if (st.mode === "move") { AXCHIPS = { conv: CHS.current, kind: "time", mode: "move", name: val }; ai(); return; }
+        const task = T.filter((x) => axKey(x.n) === axKey(val))[0];
+        AXCHIPS = null;
+        if (task) {
+          const k = T.indexOf(task);
+          if (k >= 0) T.splice(k, 1);
+          const C3 = window.AchieveXCloud;
+          if (C3 && C3.signedIn && C3.signedIn() && task.id) C3.push([{ entity: "tasks", op: "delete", id: task.id }]);
+          PL.forEach((pl) => { const o = (pl.t || []).indexOf(task); if (o >= 0) pl.t.splice(o, 1); });
+          if (window.AchieveXReminders && window.AchieveXReminders.cancelTask) window.AchieveXReminders.cancelTask(task);
+          persist();
+          chPush("a", "مسحت «" + esc(task.n) + "».");
+        }
+        ai();
+        return;
+      }
+      if (kind === "time") {
+        const task = T.filter((x) => axKey(x.n) === axKey(st.name || ""))[0];
+        AXCHIPS = null;
+        if (task) {
+          const dur = axEditDuration(task) || 25;
+          task.at = val;
+          task.en = axH24(Math.min(1439, axMins(val) + dur));
+          persist();
+          chPush("a", "ظبطت «" + esc(task.n) + "» على " + axHM(axMins(val)) + ".");
+        }
+        ai();
+        return;
+      }
+    }
+
     function axDelTurn(t, answer) {
       const s = axCommandText(t);
-      const m = s.match(AX_DEL_WORD);
+      const m = s.match(AX_DEL_ANY);
       if (!m) return false;
       const ar = axLangOf(t) === "ar";
-      const rest = s.slice(m[0].length).trim()
+      const rest = s.slice(m.index + m[0].length).trim()
         .replace(/^[،,:.!؟]+/, "")
         .replace(/[،,:.!؟]+$/, "")
-        .replace(/^(?:المهمه|مهمه|التاسك|تاسك|task|the task)\s+(?:اللي اسمها|اللي اسمه|اسمها|اسمه)\s+/i, "")
+        .replace(/^(?:المهمه|مهمه|المهمة|مهمة|التاسك|تاسك|task|the task)\s+/i, "")
         .replace(/^(?:اللي\s+)?(?:اسمها|اسمه|called|named)\s+/i, "")
         .trim();
-      const it = !!m[1] || !rest || AX_DEL_IT.has(rest.replace(/\s+/g, " ").trim());
+      const it = !rest || AX_DEL_IT.has(rest.replace(/\s+/g, " ").trim());
       let targets = [];
       if (it) {
         const jt = axJustTask();
         if (!jt) {
-          answer(ar ? "مفيش مهمة ضفتها في المحادثة دي قريب عشان أمسحها. اكتبي اسم المهمة اللي عايزة تمسحيها."
+          AXDELWAIT = { at: Date.now(), conv: CHS.current };
+          answer(ar ? "مفيش مهمة ضفتها في المحادثة دي قريب عشان أمسحها. اكتب اسم المهمة اللي عايز تمسحها."
                     : "I haven't added a task in this conversation just now, so there is nothing to delete. Tell me the task's name.");
           return true;
         }
@@ -10350,11 +10962,14 @@
       } else {
         targets = axDelMatches(rest);
         if (!targets.length) {
+          AXDELWAIT = { at: Date.now(), conv: CHS.current };
+          AXCHIPS = { conv: CHS.current, kind: "pick", mode: "del" };
           answer((ar ? "مفيش مهمة اسمها «" + esc(rest.replace(/^ال/, "")) + "» في مهامك." : 'There is no task called "' + esc(rest.replace(/^ال/, "")) + '".')
             + (ar ? "\n\nقولي الاسم زي ما هو في تاب المهام وأنا أمسحها." : "\n\nGive me the name as it appears in Tasks and I will delete it."));
           return true;
         }
         if (targets.length > 1) {
+          AXCHIPS = { conv: CHS.current, kind: "pick", mode: "del" };
           const lines = targets.slice(0, 5).map((r) => {
             const when = r.c === "today" ? (ar ? "النهاردة" : "today") : r.c === "up" ? (ar ? "قادمة" : "upcoming") : (ar ? "طويلة" : "long-term");
             return "• " + esc(r.n) + (r.at ? " · " + axHM(axMins(r.at)) : "") + " · " + when;
@@ -10373,7 +10988,269 @@
       if (window.AchieveXReminders && window.AchieveXReminders.cancelTask) window.AchieveXReminders.cancelTask(task);
       if (AXJUST && task.id && AXJUST.id === task.id) AXJUST = null;
       persist();
+      AXDELWAIT = null;
       answer(ar ? "مسحت «" + esc(task.n) + "»." : 'Deleted "' + esc(task.n) + '".');
+      return true;
+    }
+
+    /* "خلي مدة «X» ساعتين", "الوقت المتوقع لمهمة X نص ساعة", "change the estimate for X to 90 minutes".
+       The estimate is the task's own hours, so this works with or without the model. */
+    const AX_EFFORT_RE = /(?:مدة|مده|المده|الوقت\s*المتوقع|الوقت\s*المقدر|وقت\s*المهمة|وقت\s*متوقع|estimated?\s*(?:effort|time|duration)|effort|duration)/i;
+    const AX_PLAN_RE = /(?:رتب|رتّب|جدول|خطة|خطط|ضيف|أضف|اضف|plan|schedule|arrange|add)\b/i;
+    function axEffortMin(s) {
+      s = axDigits(String(s || ""));
+      let d = axDurNoOffset(s);
+      if (d) return d;
+      /* a clock time is a start, never a length: "الساعة 2", "at 2", "2 pm" */
+      if (/(?:الساعة|الساعه)\s*\d|\b(?:at|am|pm)\b/i.test(s)) return null;
+      /* the unit before the number: "hours 2", "ساعات 2" (never "الساعة 2") */
+      let m = s.match(/(?:hours?|hrs?)\s*[:\-]?\s*(\d{1,2}(?:[.,]\d)?)(?!\d)/i)
+        || s.match(/(?:^|[^ا]ل?)(?:ساعات|ساعة|ساعه)\s*(\d{1,2}(?:[.,]\d)?)(?!\d)/i);
+      if (m) { const h = parseFloat(String(m[1]).replace(",", ".")); if (h > 0 && h <= 12) return Math.round(h * 60); }
+      /* a bare number at the end is hours */
+      if (/(?:الصبح|صباحا|صباحاً|العصر|عصر|مساء|مساءً|بالليل|بليل)/i.test(s)) return null;
+      m = s.match(/(?:^|[\s،:=\-])(\d{1,2}(?:[.,]\d)?)\s*$/);
+      if (m) { const h = parseFloat(String(m[1]).replace(",", ".")); if (h > 0 && h <= 12) return Math.round(h * 60); }
+      return null;
+    }
+    /* "غيّر أهمية «X» لـ ٤", "خلي ال importance بتاع Gaming 5" — with or without the model */
+    let AXIMPASK = null; /* she asked for the importance but has not named the task yet */
+    const AX_IMP_RE = /(?:importance|اهميه|أهمية|الاهميه|الأهمية|اولويه|أولوية|اولوية|priority)/i;
+    function axImpTurn(t, answer) {
+      const s = axDigits(axCommandText(t));
+      const ar = axLangOf(t) === "ar";
+      const pick = () => T.filter((x) => { const k = axKey(x.n); return !!k && axKey(s).indexOf(k) >= 0; })
+        .sort((a, b) => axKey(b.n).length - axKey(a.n).length)[0];
+      const num = s.match(/(?:^|[^0-9])([1-5])(?![0-9])/);
+      /* the number she was asked for */
+      if (AXIMPWAIT && AXIMPWAIT.conv === CHS.current && Date.now() - AXIMPWAIT.at < 10 * 60 * 1000 && num && !AX_IMP_RE.test(s)) {
+        const task = T.filter((r) => axKey(r.n) === axKey(AXIMPWAIT.name))[0];
+        AXIMPWAIT = null;
+        if (task) {
+          task.i = Number(num[1]);
+          persist();
+          answer(ar ? "أهمية «" + esc(task.n) + "» بقت " + task.i + "." : "Importance of “" + esc(task.n) + "” is now " + task.i + ".");
+          return true;
+        }
+      }
+      /* the task she was asked to name */
+      if (!AX_IMP_RE.test(s) && AXIMPASK && AXIMPASK.conv === CHS.current && Date.now() - AXIMPASK.at < 10 * 60 * 1000) {
+        const hit = pick();
+        if (hit) {
+          AXIMPASK = null;
+          if (num) {
+            hit.i = Number(num[1]);
+            persist();
+            answer(ar ? "أهمية «" + esc(hit.n) + "» بقت " + hit.i + "." : "Importance of “" + esc(hit.n) + "” is now " + hit.i + ".");
+            return true;
+          }
+          AXIMPWAIT = { at: Date.now(), conv: CHS.current, name: hit.n };
+          answer(ar ? "أهمية «" + esc(hit.n) + "» كام من ١ لـ ٥؟" : "How important is “" + esc(hit.n) + "”, from 1 to 5?");
+          return true;
+        }
+      }
+      if (!AX_IMP_RE.test(s)) return false;
+      if (/(?:رتب|رتّب|جدول|خطة|خطط|ضيف|أضف|اضف|plan|schedule|arrange|add)\b/i.test(s)) return false;
+      const hit = pick();
+      if (hit && num) {
+        hit.i = Number(num[1]);
+        persist();
+        answer(ar ? "أهمية «" + esc(hit.n) + "» بقت " + hit.i + "." : "Importance of “" + esc(hit.n) + "” is now " + hit.i + ".");
+        return true;
+      }
+      if (hit) {
+        AXIMPWAIT = { at: Date.now(), conv: CHS.current, name: hit.n };
+        answer(ar ? "أهمية «" + esc(hit.n) + "» كام من ١ لـ ٥؟" : "How important is “" + esc(hit.n) + "”, from 1 to 5?");
+        return true;
+      }
+      AXIMPASK = { at: Date.now(), conv: CHS.current };
+      answer(ar ? "أهمية أنهي مهمة؟" : "Which task's importance?");
+      return true;
+    }
+    /* a task the user names for another day belongs to that day, never to today:
+       a weekday, "بكرة", "بعد ٣ أيام", "الأسبوع الجاي", or a written date. One rule, any wording. */
+    const AX_DAYS = [[/الجمعه|الجمعة|جمعه|جمعة|friday/i, 5, "الجمعة", "Friday"],
+      [/السبت|سبت|saturday/i, 6, "السبت", "Saturday"],
+      [/الاحد|الأحد|احد|sunday/i, 0, "الأحد", "Sunday"],
+      [/الاتنين|الاثنين|اتنين|monday/i, 1, "الاتنين", "Monday"],
+      [/التلات|الثلاثاء|تلات|tuesday/i, 2, "التلات", "Tuesday"],
+      [/الاربع|الأربع|اربع|wednesday/i, 3, "الأربع", "Wednesday"],
+      [/الخميس|خميس|thursday/i, 4, "الخميس", "Thursday"]];
+    const AX_MONTHS = [["يناير|january|jan", 0], ["فبراير|february|feb", 1], ["مارس|march|mar", 2], ["ابريل|أبريل|april|apr", 3],
+      ["مايو|may", 4], ["يونيو|يونيه|june|jun", 5], ["يوليو|يوليه|july|jul", 6], ["اغسطس|أغسطس|august|aug", 7],
+      ["سبتمبر|september|sep", 8], ["اكتوبر|أكتوبر|october|oct", 9], ["نوفمبر|november|nov", 10], ["ديسمبر|december|dec", 11]];
+    function axIso(d) {
+      return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    }
+    function axDayShift(n) {
+      const now = new Date();
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate() + n);
+    }
+    /* the day she named, in any of the ways people say it; null when she named none */
+    function axWhenFrom(s) {
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      let m;
+      /* 25/12 or 25-12-2026 */
+      if ((m = s.match(/(?:^|[^\d])(\d{1,2})[\/.\-](\d{1,2})(?:[\/.\-](\d{2,4}))?(?![\d])/))) {
+        const dd = Number(m[1]), mo = Number(m[2]) - 1;
+        let yy = m[3] ? Number(m[3]) : now.getFullYear();
+        if (yy < 100) yy += 2000;
+        if (dd >= 1 && dd <= 31 && mo >= 0 && mo <= 11) {
+          let d = new Date(yy, mo, dd);
+          if (!m[3] && d < today) d = new Date(yy + 1, mo, dd);
+          return { iso: axIso(d), d: d, ar: d.getDate() + "/" + (d.getMonth() + 1), en: d.toDateString(), m: m[0].trim() };
+        }
+      }
+      /* 25 ديسمبر */
+      for (const row of AX_MONTHS) {
+        const mm = s.match(new RegExp("(\\d{1,2})\\s*(?:" + row[0] + ")", "i"));
+        if (mm) {
+          const dd = Number(mm[1]);
+          let d = new Date(now.getFullYear(), row[1], dd);
+          if (d < today) d = new Date(now.getFullYear() + 1, row[1], dd);
+          return { iso: axIso(d), d: d, ar: d.getDate() + "/" + (d.getMonth() + 1), en: d.toDateString(), m: mm[0] };
+        }
+      }
+      /* بعد ٣ أيام */
+      if ((m = s.match(/بعد\s*(\d{1,2})\s*(?:يوم|ايام|أيام|days?)/i))) {
+        const d = axDayShift(Number(m[1]));
+        return { iso: axIso(d), d: d, ar: d.getDate() + "/" + (d.getMonth() + 1), en: d.toDateString(), m: m[0] };
+      }
+      /* الأسبوع الجاي */
+      const nextWeek = /(?:الاسبوع|الأسبوع)\s*(?:الجاي|الجديد|القادم)|next week/i.test(s);
+      /* بكرة */
+      if ((m = s.match(/بكرة|بكره|غدا|غداً|غدًا|tomorrow/i))) {
+        const d = axDayShift(1);
+        return { iso: axIso(d), d: d, ar: "بكرة " + d.getDate() + "/" + (d.getMonth() + 1), en: d.toDateString(), m: m[0] };
+      }
+      /* a weekday */
+      for (const row of AX_DAYS) {
+        const mm = s.match(row[0]);
+        if (mm) {
+          let delta = (row[1] - now.getDay() + 7) % 7;
+          if (delta === 0) delta = 7;
+          if (nextWeek) delta += 7;
+          const d = axDayShift(delta);
+          return { iso: axIso(d), d: d, ar: row[2] + " " + d.getDate() + "/" + (d.getMonth() + 1), en: d.toDateString(), m: mm[0] };
+        }
+      }
+      if (nextWeek) {
+        const d = axDayShift(7);
+        return { iso: axIso(d), d: d, ar: "الأسبوع الجاي " + d.getDate() + "/" + (d.getMonth() + 1), en: d.toDateString(), m: "" };
+      }
+      return null;
+    }
+    /* "ضيف مهمة X الساعة ١١": a name and a clock time, done by the app itself, so the answer
+       never depends on how the model read the sentence */
+    function axAddTimeTurn(t, answer) {
+      const s = axDigits(axCommandText(t));
+      if (!/(?:^|[\s،])(?:و?(?:ضيف|تضيف|اضيف|حط|تحط|سجل|تسجل|ادرج|تدرج|زود|تزود|ضيفي|تضيفي|حطي|سجلي)(?:ي|يها|يه|هم|هالي|لي|يلي)?)(?=$|[\s،.!؟:])/i.test(s)) return false;
+      if (/(?:رتب|رتّب|جدول|خطة|خطط|plan|schedule|arrange)/i.test(s)) return false;
+      if (axWhenFrom(s)) return false; /* another day is handled by axFutureTurn */
+      const at = axTimeFrom(s);
+      if (!at) return false;
+      const ar = axLangOf(t) === "ar";
+      let name = s.replace(/^[\s\S]*?(?:ضيف|تضيف|اضيف|حط|تحط|سجل|تسجل|ادرج|تدرج|زود|تزود|ضيفي|تضيفي|حطي|سجلي)(?:ي|يها|يه|هم|هالي|لي|يلي)?(?=$|[\s،])/i, " ")
+        .replace(/(?:^|\s)(?:مهمه|مهمة|تاسك|task)(?=$|[\s،])/i, " ");
+      name = axCleanName(name.replace(/\s+/g, " ").trim());
+      if (!name || !/[A-Za-z\u0600-\u06FF]/.test(name)) return false;
+      const dur = 45;
+      let startMin = axMins(at);
+      /* twelve said in the evening is midnight, not noon */
+      if (startMin === 720 && axNowMin() >= 720) startMin = 23 * 60;
+      if (startMin < axNowMin()) startMin = axNowMin() + 1;
+      const end = startMin + dur;
+      if (end >= 1440) { answer(ar ? "الوقت ده مش هيكفي قبل نص الليل." : "That does not fit before midnight."); return true; }
+      const mkId = (window.AchieveXData && window.AchieveXData.newId) ? window.AchieveXData.newId : () => String(Date.now()) + Math.floor(Math.random() * 1000);
+      const ex = T.filter((x) => x.c === "today" && !x.done && axKey(x.n) === axKey(name))[0];
+      if (ex) { ex.at = axH24(startMin); ex.en = axH24(end); ex.h = axHours(dur); }
+      else T.push({ id: mkId(), n: name, c: "today", i: 3, h: axHours(dur), at: axH24(startMin), en: axH24(end) });
+      persist();
+      AXIMPWAIT = { at: Date.now(), conv: CHS.current, name: name };
+      answer(ar ? "تمام، «" + esc(name) + "» الساعة " + axHM(startMin) + ".\n\nالـ importance بتاعها كام من ١ لـ ٥؟"
+                : "Done, “" + esc(name) + "” at " + axHM(startMin) + ".\n\nHow important is it, from 1 to 5?");
+      return true;
+    }
+    function axFutureTurn(t, answer) {
+      const s = axDigits(axCommandText(t));
+      if (!/(?:^|[\s،])(?:ضيف|ضيفي|أضف|اضف|اضيف|أضيف|حط|حطي|سجل|سجلي|add|create)(?=$|[\s،])/i.test(s)) return false;
+      const when = axWhenFrom(s);
+      if (!when) return false;
+      const ar = axLangOf(t) === "ar";
+      const esc1 = (x) => String(x || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      let name = s
+        .replace(/^[\s\S]*?(?:ضيف|ضيفي|أضف|اضف|اضيف|أضيف|حط|حطي|سجل|سجلي|add|create)(?=$|[\s،])/i, "")
+        .replace(/(?:^|\s)(?:مهمه|مهمة|تاسك|task)(?=$|[\s،])/i, " ")
+        .replace(/(?:الساعه|الساعة|at)\s*\d{1,2}(?::\d{2})?\s*(?:بليل|بالليل|الصبح|صباحا|مساء|العصر|am|pm|ص|م)?/gi, " ")
+        .replace(/(?:يوم|في|على)\s+(?:الجمعه|الجمعة|جمعه|السبت|سبت|الاحد|الأحد|الاتنين|الاثنين|التلات|الثلاثاء|الاربع|الأربع|الخميس)/gi, " ")
+        .replace(/(?:الاسبوع|الأسبوع)\s*(?:الجاي|الجديد|القادم)/gi, " ")
+        .replace(/بعد\s*\d{1,2}\s*(?:يوم|ايام|أيام|days?)/gi, " ")
+        .replace(/بكرة|بكره|غدا|غداً|غدًا|tomorrow/gi, " ");
+      if (when.m) name = name.replace(new RegExp(esc1(when.m), "i"), " ");
+      name = name.replace(/\s+/g, " ").replace(/^[\s،:.!؟]+|[\s،:.!؟]+$/g, "").trim();
+      if (!name || !/[\u0600-\u06FFa-zA-Z]/.test(name)) {
+        answer(ar ? "اسم المهمة إيه؟" : "What is the task called?");
+        return true;
+      }
+      const mkId = (window.AchieveXData && window.AchieveXData.newId) ? window.AchieveXData.newId : () => String(Date.now()) + Math.floor(Math.random() * 1000);
+      const dup = T.filter((x) => axKey(x.n) === axKey(name) && !x.done)[0];
+      if (dup) { dup.c = "up"; dup.d = when.iso; delete dup.at; delete dup.en; delete dup.h; }
+      else T.push({ id: mkId(), n: name, c: "up", d: when.iso, i: 3 });
+      persist();
+      answer(ar ? "ضفت «" + esc(name) + "» في المهام القادمة، " + when.ar + "."
+                : "Added “" + esc(name) + "” to upcoming, " + when.en + ".");
+      return true;
+    }
+    function axCleanName(n) {
+      let x = String(n || "");
+      for (let i = 0; i < 4; i++) {
+        x = x
+          .replace(/\s+(?:النهارده|النهاردة|بكرة|بكره|دلوقتي|today|tomorrow)\s*$/i, "")
+          .replace(/\s+(?:يوم\s+)?(?:الجمعه|الجمعة|جمعه|جمعة|السبت|سبت|الاحد|الأحد|احد|الاتنين|الاثنين|اتنين|التلات|الثلاثاء|تلات|الاربع|الأربع|اربع|الخميس|خميس|friday|saturday|sunday|monday|tuesday|wednesday|thursday)\s*$/i, "")
+          .replace(/\s+(?:الساعه|الساعة|at)\s*\d{1,2}(?::\d{2})?\s*(?:بليل|بالليل|الصبح|صباحا|صباحاً|مساء|مساءً|العصر|am|pm|ص|م)?\s*$/i, "")
+          .replace(/\s+\d{1,2}(?::\d{2})?\s*(?:بليل|بالليل|الصبح|صباحا|مساء|العصر|am|pm)\s*$/i, "")
+          .replace(/\s+ال\s*\d{1,2}(?::\d{2})?\s*$/i, "")
+          .replace(/\s+(?:الاسبوع|الأسبوع)\s*(?:الجاي|الجديد|القادم)\s*$/i, "")
+          .trim();
+      }
+      return x || String(n || "").trim();
+    }
+    function axDurTurn(t, answer) {
+      const raw = axCommandText(t);
+      const s = axDigits(raw);
+      if (!AX_EFFORT_RE.test(s)) return false;
+      if (AX_PLAN_RE.test(s)) return false;
+      const d = axEffortMin(s);
+      if (!d) return false;
+      const ar = axLangOf(t) === "ar";
+      const kt = axKey(s);
+      let hit = null, best = -1;
+      T.forEach((x) => {
+        const k = axKey(x.n);
+        if (!k || kt.indexOf(k) < 0) return;
+        if (k.length > best) { best = k.length; hit = x; }
+      });
+      if (!hit) {
+        const jt = axJustTask();
+        if (!jt) {
+          answer(ar ? "قولي اسم المهمة اللي عايز تغير وقتها المتوقع."
+                    : "Which task should I change the estimate for?");
+          return true;
+        }
+        hit = jt;
+      }
+      if (hit.at) {
+        const st = axMins(hit.at);
+        const end = st + d;
+        if (end >= 1440) { answer(ar ? "المدة دي مش هتخلص قبل نص الليل." : "That does not fit before midnight."); return true; }
+        hit.en = axH24(end);
+      }
+      hit.h = Math.round((d / 60) * 1000) / 1000;
+      persist();
+      AXJUST = null;
+      answer(ar ? "ظبطت الوقت المتوقع لـ«" + esc(hit.n) + "» على " + axDurText(d, true) + "."
+                : "Set the estimated effort for “" + esc(hit.n) + "” to " + axDurText(d, false) + ".");
       return true;
     }
 
@@ -10558,6 +11435,13 @@
       return m + (m === 1 ? " minute" : " minutes");
     }
     /* the closest task names, for a dependency that does not match anything */
+    /* a name that is not in her list is answered with what is, never with "which task?" */
+    function axNoTaskMsg(name, ar) {
+      const near = axNearNames(name) || T.filter((x) => !x.done).slice(0, 4).map((x) => "«" + esc(x.n) + "»").join("، ");
+      return (ar ? "مفيش مهمة اسمها «" + esc(name) + "»." : 'There is no task called "' + esc(name) + '".')
+        + (near ? (ar ? " اللي عندك: " + near + "." : " You have: " + near + ".") : "")
+        + (ar ? " اكتب الاسم زي ما هو في التاب." : " Write the name as it is in the tab.");
+    }
     function axNearNames(name) {
       const want = axDepKey(name);
       if (!want) return "";
@@ -10715,7 +11599,7 @@
       return true;
     }
     function axPending() {
-      return AXPLAN && !AXPLAN.needMin && AXPLAN.conv === CHS.current && AXPLAN.day === new Date().toDateString() && AXPLAN.at && Date.now() - AXPLAN.at < 30 * 60 * 1000 ? AXPLAN : null;
+      return AXPLAN && !AXPLAN.needMin && AXPLAN.conv === CHS.current && AXPLAN.day === new Date().toDateString() ? AXPLAN : null;
     }
     function axRememberPlan(rows) {
       AXPLAN = rows;
@@ -10726,12 +11610,52 @@
     }
     function axShownPlan() {
       const p = AXSHOWN;
-      return p && !p.needMin && p.conv === CHS.current && p.day === new Date().toDateString()
-        && p.at && Date.now() - p.at < 30 * 60 * 1000 ? p : null;
+      return p && !p.needMin && p.conv === CHS.current && p.day === new Date().toDateString() ? p : null;
+    }
+    /* the verb a question is asking about: «تحب نبدأ؟» and «ابدأ» are the same word to her */
+    function axVerbRoot(w) {
+      let x = String(w || "").replace(/[\u060C\u061B\u061F?!.,]/g, "").replace(/^[ووف]/, "").replace(/^[نيتأا]/, "");
+      x = x.replace(/(?:ها|ه|هم|نا|ين|ون|وا|ي|ا)$/, "");
+      return x;
+    }
+    /* an offer or a yes/no question: «تحب نبدأ؟»، «نعتمد الخطة؟»، «أرتبهم؟» */
+    const AX_OFFER = /(?:تحب|تحبي|عايز|عاوز|نبدأ|نرتب|أرتب|نضيف|أضيف|نعتمد|أعتمد|أعمل|نعمل|أجهز|نجهز|ينفع|هل|would you like|shall|do you want)/i;
+    const AX_NEG = /^(?:لا|لأ|لأه|مش|بلاش|مفيش|مش عايز|مش عاوز|لسه|no|nope|not)/i;
+    /* today's open tasks, once each, as plan rows; null when they cannot be fitted */
+    function axOpenPlanRows() {
+      const seen = new Set();
+      const openToday = T.filter((x) => !x.d && x.c === "today" && axTaskName(x.n))
+        .filter((x) => { const kk = axKey(x.n); if (seen.has(kk)) return false; seen.add(kk); return true; });
+      if (!openToday.length) return null;
+      /* the row carries the task itself, so approving re-times that task instead of adding a twin */
+      const items = openToday.map((x) => ({ n: x.n, min: axEditDuration(x) || 25, src: x }));
+      const caps = axFlexCaps("");
+      /* as many as the day holds, in order: what does not fit waits for another day */
+      for (let k = items.length; k >= 1; k--) {
+        const rev = axFlexRows(items.slice(0, k), caps.cap, caps.brk);
+        if (rev && rev.length === k && axRowsOK(rev)) { rev.dropped = items.length - k; return rev; }
+      }
+      return null;
+    }
+    /* the line that says what did not fit, so nothing disappears without a word */
+    function axDroppedNote(rev, ar) {
+      const n = rev && rev.dropped ? rev.dropped : 0;
+      if (!n) return "";
+      return "\n\n" + (ar
+        ? "وفضلت " + n + (n === 1 ? " مهمة" : " مهام") + " مش داخلة النهاردة، هتفضل في المهام."
+        : n + (n === 1 ? " task" : " tasks") + " did not fit today and stay in your tasks.");
     }
     function axConfirmPlan(t) {
       const k = axKey(t);
-      if (/^(?:تمام|ماشي|ايوه|اكيد|ينفع|اوكي|اوك|موافق[ه]?|ok|okay|yes|sure|go ahead)[\s،.!؟]*$/i.test(k)) return true;
+      /* a short answer to a yes/no question the assistant just asked is a yes, whatever words
+         she uses: «أه»، «اعتمد»، «ابدأ»، «رتب»، «خلاص» — unless it is a negation */
+      let axLastA = "";
+      for (let i = chat.length - 1; i >= 0; i--) { if (chat[i][0] === "a") { axLastA = String(chat[i][1] || ""); break; } }
+      if (axLastA && /[؟?]/.test(axLastA) && AX_OFFER.test(axLastA)) {
+        const words = k.replace(/[\u060C\u061B\u061F?!.,]/g, " ").split(/[^\u0600-\u06FFa-zA-Z]+/).filter(Boolean);
+        if (words.length && words.length <= 3 && !AX_NEG.test(k)) return true;
+      }
+      if (/^(?:تمام|ماشي|ايوه|أه|آه|اه|اها|أها|يب|اكيد|ينفع|اوكي|اوك|موافق[ه]?|ابدأ|ابدا|ابدأها|نفذ|نفّذ|نفذها|اعتمد|اعتمدها|يلا|ok|okay|yes|sure|go ahead|start)[\s،.!؟]*$/i.test(k)) return true;
       if (axRefersAdd(t)) return true;
       // "تمام ضيفه في المهام الجدول اللي عملته" confirms the plan on screen.
       const go = /(?:^|[\s،])(?:تمام|ماشي|ايوه|اكيد|ينفع|اوكي|اوك|موافق|ok|okay|yes|sure)(?=$|[\s،.!؟])/i.test(k);
@@ -10749,7 +11673,6 @@
     function axCommitDurations(t) {
       const p = AXPLAN;
       if (!p || !p.needMin || p.conv !== CHS.current || p.day !== new Date().toDateString()) return null;
-      if (!p.at || Date.now() - p.at > 30 * 60 * 1000) { AXPLAN = null; return null; }
       const d = axDur(t);
       if (!d) return null;
       const ar = axLangOf(t) === "ar";
@@ -10932,7 +11855,8 @@
       // They are accepted only when every name shares a real word with the message,
       // and only through the preview, so nothing is written before the user sees it.
       if (!Array.isArray(items) || !items.length || items.length > 12) return null;
-      const words = new Set(axKey(t).split(/[^0-9a-z\u0600-\u06ff]+/).filter((w) => w.length >= 3));
+      const keyT = axKey(t);
+      const words = new Set(keyT.split(/[^0-9a-z\u0600-\u06ff]+/).filter((w) => w.length >= 3));
       const out = [], seen = new Set();
       for (const it of items) {
         const n = String((it && it.name) || "").trim();
@@ -10941,7 +11865,9 @@
         if (seen.has(k)) return null;
         seen.add(k);
         const parts = k.split(/[^0-9a-z\u0600-\u06ff]+/).filter((w) => w.length >= 3);
-        if (!parts.length || !parts.some((w) => words.has(w))) return null;
+        /* a short name ("kk") is accepted when she wrote it herself, as a whole word */
+        const saidIt = k.length > 0 && new RegExp("(?:^|[^0-9a-z\\u0600-\\u06ff])" + k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:$|[^0-9a-z\\u0600-\\u06ff])").test(keyT);
+        if (!saidIt && (!parts.length || !parts.some((w) => words.has(w)))) return null;
         const min = axEstimateMin(n) || (Number(it.durationMin) > 0 ? Math.round(it.durationMin) : 0);
         if (!min) return null;
         out.push({ n, min });
@@ -10952,10 +11878,47 @@
       const say = esc(reply.say.trim());
       const a = reply.actions;
       const ar = axLangOf(t) === "ar";
-      const intent = axIntent(t);
+      const intent = axIntentCtx(t);
+      /* she asked for the estimate, not for a new start time: whatever the model read it as,
+         a moveTask here is the estimated effort she named */
+      if (!attachment && Array.isArray(a) && a.length) {
+        const sT = axDigits(String(t || ""));
+        if (AX_EFFORT_RE.test(sT)) {
+          const mins = axEffortMin(sT);
+          if (mins) a.forEach((x) => {
+            if (x && x.type === "moveTask") { delete x.start; x.type = "setDuration"; x.durationMin = mins; }
+          });
+        }
+      }
+      /* the assistant offered to arrange her day and she answered "ok": show the plan itself
+         instead of complaining that nothing was shown */
+      if (!attachment && !axPending() && !axShownPlan() && axConfirmPlan(t) && !axEvidenceItems(t).length) {
+        let lastA = "";
+        for (let i = chat.length - 1; i >= 0; i--) { if (chat[i][0] === "a") { lastA = String(chat[i][1] || ""); break; } }
+        if (/أرتب|ترتيب|جدول|خطة|خطط|نبدأ|schedule|arrange|plan/i.test(lastA)) {
+          const rev = axOpenPlanRows();
+          if (rev) {
+            axRememberPlan(rev);
+            const bk = rev.brk || 0;
+            const head = ar ? "ده الجدول:" : "Here's the schedule:";
+            return head + "\n\n" + axFlexBody(rev, ar, bk) + axPlanTotal(rev, ar) + axPlanConfirmText(ar) + axDroppedNote(rev, ar);
+          }
+        }
+      }
       if (a.length === 1 && a[0].type === "approve") {
         const pending = axPending() || axShownPlan();
-        if (!pending) return ar ? "مفيش جدول معروض أضيفه. قولي إيه المهام اللي عايزها." : "There's no plan on screen to add. Which tasks do you mean?";
+        if (!pending) {
+          /* she approved a plan described in words: build it from her open tasks and add it */
+          const built = axOpenPlanRows();
+          if (built) {
+            if (built.some((row) => axMins(row.at) <= axNowMin())) return axCannotFit(ar);
+            if (axAlreadyToday(built)) return axCannotApply(ar);
+            AXPLAN = null; AXSHOWN = null;
+            axAddRows(built);
+            return say + "\n\n" + axAddedText(built, ar) + axDroppedNote(built, ar);
+          }
+          return ar ? "مفيش جدول معروض أضيفه. قولي إيه المهام اللي عايزها." : "There's no plan on screen to add. Which tasks do you mean?";
+        }
         AXPLAN = null; AXSHOWN = null;
         if (!axRowsOK(pending) || pending.some((row) => axMins(row.at) <= axNowMin())) return axCannotFit(ar);
         if (axAlreadyToday(pending)) return axCannotApply(ar);
@@ -10976,6 +11939,8 @@
       const allowed = new Map(source.items.map((it) => [axKey(it.n), it.n]));
       const rows = [], edits = [], used = new Set();
       for (const action of a) {
+        /* the title is the task, not the sentence it came in */
+        if (action && action.type === "createTask" && typeof action.name === "string") action.name = axCleanName(action.name);
         if (action.type === "planDay") {
           if (!intent.plan && !intent.add) return axCannotApply(ar);
           const names = action.items.map((it) => axKey(it.name));
@@ -11044,42 +12009,64 @@
           const input = source.items.find((it) => axKey(it.n) === name);
           /* she named the time in the same message ("الساعة 9 الصبح"): that is her start */
           const saidStart = axTimeFrom(t);
-          if (input.typedStart === false && saidStart && saidStart === action.start) input.typedStart = true;
-          if (input.typedStart === false || input.at && input.at !== action.start) return axAskTime(ar);
+          /* the time in her own words is the start, whatever the model returned: she is never
+             asked for something she already wrote, and never given an hour she did not say */
+          if (saidStart) { action.start = saidStart; input.typedStart = true; }
+          if (input.typedStart === false || input.at && input.at !== action.start) {
+            /* she is about to answer with the start: keep what she already gave, so the next
+               message finishes this task instead of starting a new question */
+            AXWAIT_CREATE = { at: Date.now(), conv: CHS.current, name: action.name,
+              min: (input.givenMin !== null && input.givenMin !== undefined) ? input.givenMin : (axEstimateMin(action.name) || action.durationMin) };
+            return axAskTime(ar);
+          }
           if (input.givenMin !== null && input.givenMin !== undefined && input.givenMin !== action.durationMin) return axCannotApply(ar);
           const dur = (input.givenMin !== null && input.givenMin !== undefined)
             ? input.givenMin
             : (axEstimateMin(action.name) || action.durationMin);
           let startMin = axMins(action.start);
+          /* twelve said in the evening is midnight, not noon */
+          if (startMin === 720 && axNowMin() >= 720) startMin = 23 * 60;
           if (startMin < axNowMin()) startMin = axNowMin() + 1;
           const end = startMin + dur;
           if (end >= 1440) return axCannotFit(ar);
-          rows.push({ n: allowed.get(name), at: axH24(startMin), en: axH24(end), min: dur, src: input.src });
-        } else if (action.type === "deleteTask" || action.type === "renameTask" || action.type === "setDuration") {
+          /* the same task already in today: she means its time, so it moves rather than fails */
+          const exToday = input.src || T.filter((x) => x.c === "today" && !x.done && axKey(x.n) === name)[0] || null;
+          rows.push({ n: allowed.get(name), at: axH24(startMin), en: axH24(end), min: dur, src: exToday });
+        } else if (action.type === "deleteTask" || action.type === "renameTask" || action.type === "setDuration" || action.type === "setImportance") {
           const found = T.filter((r) => axKey(r.n) === name);
-          if (found.length !== 1) return axCannotApply(ar);
-          const task = found[0];
-          if (action.type === "deleteTask") edits.push({ task: task, del: true });
-          else if (action.type === "renameTask") {
-            const next = String(action.newName).trim();
-            if (!axTaskName(next) || T.some((r) => r !== task && axKey(r.n) === axKey(next))) return axCannotApply(ar);
-            edits.push({ task: task, name: next });
+          if (!found.length) return axNoTaskMsg(action.name, ar);
+          /* the same name twice in her list is still one thing she asked to delete */
+          if (found.length > 1) {
+            if (action.type !== "deleteTask") return axCannotApply(ar);
+            found.forEach((dup) => edits.push({ task: dup, del: true }));
           } else {
-            const min = action.durationMin;
-            if (task.at) {
-              const end = axMins(task.at) + min;
-              if (end >= 1440) return axCannotFit(ar);
-              edits.push({ task: task, min: min, end: axH24(end) });
-            } else edits.push({ task: task, min: min });
+            const task = found[0];
+            if (action.type === "deleteTask") edits.push({ task: task, del: true });
+            else if (action.type === "renameTask") {
+              const next = String(action.newName).trim();
+              if (!axTaskName(next) || T.some((r) => r !== task && axKey(r.n) === axKey(next))) return axCannotApply(ar);
+              edits.push({ task: task, name: next });
+            } else if (action.type === "setImportance") {
+              edits.push({ task: task, imp: Math.round(Number(action.importance)) });
+            } else {
+              const min = action.durationMin;
+              if (task.at) {
+                const end = axMins(task.at) + min;
+                if (end >= 1440) return axCannotFit(ar);
+                edits.push({ task: task, min: min, end: axH24(end) });
+              } else edits.push({ task: task, min: min });
+            }
           }
         } else {
           const moving = action.type === "moveTask";
           if ((moving ? !intent.move : !intent.done) || !axCheckTarget(t, action.name)) return axCannotApply(ar);
-          const matches = T.filter((r) => axKey(r.n) === name);
-          if (matches.length !== 1 || (moving && (matches[0].done || matches[0].c !== "today"))) return axCannotApply(ar);
+          const allM = T.filter((r) => axKey(r.n) === name);
+          const matches = allM.length > 1 ? allM.filter((r) => r.c === "today" && !r.done) : allM;
+          if (!matches.length) return axNoTaskMsg(action.name, ar);
+          if (moving && (matches[0].done || matches[0].c !== "today")) return axCannotApply(ar);
           const task = matches[0];
           if (moving) {
-            if (axExplicitStart(t) !== action.start) return axAskTime(ar);
+            if (axExplicitStart(t) !== action.start) { AXWAIT_TIME = { at: Date.now(), conv: CHS.current, name: action.name }; AXCHIPS = { conv: CHS.current, kind: "time", mode: "move", name: action.name }; return axAskTime(ar); }
             const duration = axEditDuration(task);
             const end = axMins(action.start) + (duration || 0);
             if (!duration || axMins(action.start) < axNowMin() || end >= 1440) return axCannotFit(ar);
@@ -11111,6 +12098,9 @@
           edit.task.h = Math.round((edit.min / 60) * 1000) / 1000;
           if (edit.end) edit.task.en = edit.end;
           changed = true;
+        } else if (edit.imp) {
+          edit.task.i = edit.imp;
+          changed = true;
         } else if (edit.start) {
           edit.task.at = edit.start;
           edit.task.en = edit.end;
@@ -11127,6 +12117,9 @@
         ? (ar ? "غيّرت اسم «" : 'Renamed "') + esc(edit.task.n) + (ar ? "»." : '".')
         : edit.min
         ? (ar ? "«" : '"') + esc(edit.task.n) + (ar ? "» بقت " : '" is now ') + edit.min + (ar ? " دقيقة." : " minutes.")
+        : edit.imp
+        ? (ar ? "أهمية «" : 'Importance of "') + esc(edit.task.n) + (ar ? "» بقت " : '" is now ') + edit.imp + "."
+        
         : edit.start
         ? (ar ? "اتنقلت «" : 'Moved "') + esc(edit.task.n) + (ar ? "» للساعة " : '" to ') + axLtr(axHM(axMins(edit.start))) + "."
         : (ar ? "«" : '"') + esc(edit.task.n) + (ar ? "» متعلّم عليها كمكتملة." : '" is marked complete.')).join("\n");
@@ -11158,6 +12151,7 @@
         const now = Date.now(), out = {};
         Object.keys(LASTIN).forEach((k) => { if (LASTIN[k]) out[k] = { at: now }; });
         localStorage.setItem("achievex.near.v1", JSON.stringify(out));
+        localStorage.setItem("achievex.cat.v1", JSON.stringify(CATLAST || {}));
       } catch (e) { /* private mode */ }
     }
     function send(t) {
@@ -11177,7 +12171,21 @@
         if (sc0 && sc0.classList.contains("on")) ai();
         return;
       }
+      /* RAG: the file she attaches is also saved to her documents, so a later question can use
+         it without sending it again */
+      if (nm && dat && C && C.rpc && C.signedIn && C.signedIn()) { // RAG
+        const nmR = nm, datR = dat; // RAG
+        Promise.resolve().then(() => C.rpc("uploadDoc", { name: nmR, mime: (datR && datR.mime) || "application/octet-stream", data: (datR && datR.data) || "" })) // RAG
+          .then((r) => { // RAG
+            if (!r || !r.chunks || !current()) return; // RAG
+            chPush("a", axGenderSay("حفظت «" + esc(nmR) + "» في ملفاتك (" + r.chunks + " جزء). تقدر تسألني عنه بعدين من غير ما تبعته تاني.")); // RAG
+            const scR = $("#ai"); // RAG
+            if (scR && scR.classList.contains("on")) ai(); // RAG
+          }) // RAG
+          .catch(() => {}); // RAG
+      } // RAG
       const conv = CHS.current;
+      AXCHIPS = null;
       ai();
       const C = window.AchieveXCloud;
       const account = () => { const s = C && C.session && C.session(); return s ? s.id || s.email || s.access_token : null; };
@@ -11194,16 +12202,109 @@
         const screen = $("#ai");
         if (screen && screen.classList.contains("on")) ai();
       };
+      /* commands said in plain words are carried out here, before the model is asked:
+         a delete, a re-time, the ok after an offered schedule, and a schedule itself.
+         canModel and qAsk are declared further down, so this block works them out itself. */
+      const axQ = !nm && !!(C && C.rpc && C.signedIn && C.signedIn()) && axIsQuestion(t);
+      if (!nm && !axQ) {
+        const moveTo = (taskX, stX) => {
+          const durX = axEditDuration(taskX) || 25;
+          taskX.at = stX;
+          taskX.en = axH24(Math.min(1439, axMins(stX) + durX));
+          persist();
+          const arX = axLangOf(t) === "ar";
+          answer((arX ? "ظبطت «" + esc(taskX.n) + "» على " + axHM(axMins(stX)) + "." : 'Moved "' + esc(taskX.n) + '" to ' + axHM(axMins(stX)) + "."));
+        };
+        /* "خلي مهمة TLOU الساعة 9": the sentence names the task and the hour, so do it */
+        const sdM = String(t || "");
+        const stX = axHourIn(sdM);
+        if (stX && /(?:انقل|نقل|غير|غيّر|عدل|عدّل|خلي|خلّي|اجعل|ظبط|move|reschedule)/i.test(sdM)) {
+          const kt3 = axKey(sdM);
+          const hit3 = T.filter((x) => { const k = axKey(x.n); return !!k && kt3.indexOf(k) >= 0; })
+            .sort((a, b) => axKey(b.n).length - axKey(a.n).length)[0];
+          if (hit3) { AXWAIT_TIME = null; moveTo(hit3, stX); return; }
+        }
+        /* the app asked when the new task starts: this message is that answer */
+        if (AXWAIT_CREATE && AXWAIT_CREATE.conv === CHS.current && Date.now() - AXWAIT_CREATE.at < 10 * 60 * 1000) {
+          const stC = axHourIn(t);
+          if (stC) {
+            const c = AXWAIT_CREATE;
+            const startMin = axMins(stC), dur = Math.max(1, c.min || 30), end = startMin + dur;
+            if (end < 1440) {
+              AXWAIT_CREATE = null;
+              const mkId = (window.AchieveXData && window.AchieveXData.newId) ? window.AchieveXData.newId : () => String(Date.now()) + Math.floor(Math.random() * 1000);
+              T.push({ id: mkId(), n: c.name, c: "today", i: 3, h: axHours(dur), at: axH24(startMin), en: axH24(end) });
+              persist();
+              AXIMPWAIT = { at: Date.now(), conv: CHS.current, name: c.name };
+              const arC = axLangOf(t) === "ar";
+              answer(arC ? "تمام، «" + esc(c.name) + "» الساعة " + axHM(startMin) + ".\n\nالـ importance بتاعها كام من ١ لـ ٥؟"
+                         : "Done, “" + esc(c.name) + "” at " + axHM(startMin) + ".\n\nHow important is it, from 1 to 5?");
+              return;
+            }
+          }
+        }
+        /* she was just asked what time: a bare hour is that answer, whether the question
+           came from here or from the model's own wording */
+        const st0 = axHourIn(t);
+        if (st0) {
+          let lastA1 = "";
+          for (let i = chat.length - 1; i >= 0; i--) { if (chat[i][0] === "a") { lastA1 = String(chat[i][1] || ""); break; } }
+          const askedTime = /(?:الساعة|الساعه|لساعة|لساعه|ساعة|ساعه)\s*كام|كام النهاردة|الميعاد مش واضح|what time/i.test(lastA1);
+          if (askedTime) {
+            const named = T.map((x) => x.n).filter((n) => n && lastA1.indexOf(n) >= 0).sort((a, b) => String(b).length - String(a).length)[0];
+            const wantName = (AXWAIT_TIME && AXWAIT_TIME.conv === CHS.current) ? AXWAIT_TIME.name : named;
+            const taskT = T.filter((x) => axKey(x.n) === axKey(wantName || ""))[0];
+            if (taskT) { AXWAIT_TIME = null; moveTo(taskT, st0); return; }
+          }
+        }
+        /* she was just asked which task to delete: the next short message is the name */
+        if (AXDELWAIT && AXDELWAIT.conv === CHS.current && Date.now() - AXDELWAIT.at < 5 * 60 * 1000) {
+          const w = String(t || "").trim().split(/\s+/).filter(Boolean);
+          if (w.length && w.length <= 6) { AXDELWAIT = null; if (axDelTurn("امسح " + t, answer)) return; }
+        }
+        if (axDelTurn(t, answer)) return;
+        if (axFutureTurn(t, answer)) return;
+        if (axAddTimeTurn(t, answer)) return;
+        if (axDurTurn(t, answer)) return;
+        if (axImpTurn(t, answer)) return;
+        if (axJustTask() && axJustEdit(t, answer)) return;
+        if (!axPending() && !axShownPlan() && axConfirmPlan(t)) {
+          let lastA0 = "";
+          for (let i = chat.length - 1; i >= 0; i--) { if (chat[i][0] === "a") { lastA0 = String(chat[i][1] || ""); break; } }
+          if (/أرتب|ترتيب|جدول|خطة|خطط|نبدأ|schedule|arrange|plan/i.test(lastA0)) {
+            const rev0 = axOpenPlanRows();
+            if (rev0 && axRowsOK(rev0)) {
+              AXPLAN = null; AXSHOWN = null;
+              axAddRows(rev0);
+              const ar0 = axLangOf(t) === "ar";
+              answer((ar0 ? "ظبطت جدولك:" : "Here is your schedule:") + "\n\n" + axFlexBody(rev0, ar0, rev0.brk || 0) + axDroppedNote(rev0, ar0));
+              return;
+            }
+          }
+        }
+        if (!axPending() && !axShownPlan()) {
+          const ip = axIntentCtx(t);
+          if (ip.plan || axIsFlex(t)) {
+            const locP = axFlexTurn(t) || axPlanTurn(t);
+            if (locP) { answer(locP); return; }
+          }
+        }
+      }
+
       if (!nm && axPersonTurn(t, answer)) return;
       /* a message that asks something goes to the assistant, so the answer is not lost */
       const canModel = !!(C && C.rpc && C.signedIn && C.signedIn());
       const qAsk = !nm && canModel && axIsQuestion(t);
       /* a draft waiting for its start answers first: "بعد ساعة" is its start, not an edit */
       const pendD = nm ? null : axDraftGet();
-      if (pendD && !pendD.start && !qAsk && axAddDraftTurn(t, answer)) return;
-      if (!nm && axJustEdit(t, answer)) return;
-      if (!nm && axDelTurn(t, answer)) return;
-      if (!nm && AXJUST && AXJUST.conv === CHS.current && Date.now() - AXJUST.at < 3 * 60 * 1000) {
+      if (!canModel && pendD && !pendD.start && !qAsk && axAddDraftTurn(t, answer)) return;
+      if (!canModel && !nm && axJustEdit(t, answer)) return;
+      if (!canModel && !nm && axFutureTurn(t, answer)) return;
+      if (!canModel && !nm && axAddTimeTurn(t, answer)) return;
+      if (!canModel && !nm && axDurTurn(t, answer)) return;
+      if (!canModel && !nm && axImpTurn(t, answer)) return;
+      if (!canModel && !nm && axDelTurn(t, answer)) return;
+      if (!canModel && !nm && AXJUST && AXJUST.conv === CHS.current && Date.now() - AXJUST.at < 3 * 60 * 1000) {
         const mer = axMeridiem(t);
         const jt = mer ? T.find((x) => x.id === AXJUST.id) : null;
         if (jt) {
@@ -11224,13 +12325,13 @@
           }
         }
       }
-      const confirmed = !nm && axCommitPending(t);
+      const confirmed = !canModel && !nm && axCommitPending(t);
       if (confirmed) { answer(confirmed); return; }
-      const filled = !nm && axCommitDurations(t);
+      const filled = !canModel && !nm && axCommitDurations(t);
       if (filled) { answer(filled); return; }
 
-      if (!nm && !qAsk && axAddDraftTurn(t, answer)) return;
-      if (!nm && AXIMPWAIT && Date.now() - AXIMPWAIT.at < 10 * 60 * 1000 && AXIMPWAIT.conv === CHS.current) {
+      if (!canModel && !nm && !qAsk && axAddDraftTurn(t, answer)) return;
+      if (!canModel && !nm && AXIMPWAIT && Date.now() - AXIMPWAIT.at < 10 * 60 * 1000 && AXIMPWAIT.conv === CHS.current) {
         const im = axDigits(t).match(/(?:^|[^0-9])([1-5])(?![0-9])/);
         if (im) {
           const task = T.find((r) => axKey(r.n) === axKey(AXIMPWAIT.name));
@@ -11244,7 +12345,7 @@
           }
         }
       }
-      if (!nm && axIntent(t).add && !axRefersAdd(t) && !axEvidenceItems(t).length) {
+      if (!canModel && !nm && axIntent(t).add && !axRefersAdd(t) && !axEvidenceItems(t).length) {
         /* 4.11: the list she agreed on earlier answers this instead of asking her to retype it */
         const foundL = axFindList(t);
         if (foundL) {
@@ -11265,7 +12366,7 @@
         }
         if (!qAsk && axAddDraftTurn(t, answer)) return;
       }
-      if (!axIsFlex(t) || nm) AXPLAN = null;
+      if (nm) AXPLAN = null;
       const fallback = (reply) => {
         if (!current()) return;
         const legacy = !nm && (axFlexTurn(t) || axAddTurn(t) || axPlanTurn(t));
@@ -11281,17 +12382,51 @@
       // v1 is harmless to the deployed function: it still returns the usual {reply: text}.
       const messages = aiMessages(txt, nm);
       const ask = Promise.resolve().then(() => C.rpc("assistant", { messages: messages, context: aiContext(), attachment: dat, actionProtocol: 1 }));
-      const p = C.withTimeout ? C.withTimeout(ask, 25000) : ask;
+      const p = C.withTimeout ? C.withTimeout(ask, 40000) : ask;
       const retry = () => Promise.resolve().then(() => C.rpc("assistant", { messages: messages, context: aiContext(), attachment: dat, actionProtocol: 1 }));
       p.then((res) => {
         if (!current()) return;
         const reply = res && typeof res.reply === "string" ? res.reply.trim() : "";
         const parsed = axReadActions(reply);
+        /* the model's wording is not the contract: when it answers with nothing to run, the plan
+           and the approval are still built from her own tasks instead of a dead end */
+        const localRun = () => {
+          if (nm) return null;
+          try {
+            if (axConfirmPlan(t)) {
+              let lastA = "";
+              for (let i = chat.length - 1; i >= 0; i--) { if (chat[i][0] === "a") { lastA = String(chat[i][1] || ""); break; } }
+              if (axPending() || axShownPlan() || /أرتب|ترتيب|جدول|خطة|خطط|نبدأ|schedule|arrange|plan/i.test(lastA)) {
+                const done = axRunActions({ say: "", actions: [{ type: "approve" }] }, t, nm);
+                if (done && !/مفيش جدول معروض|no plan on screen/i.test(done)) return done;
+              }
+            }
+            const i0 = axIntentCtx(t);
+            if (i0.plan || axIsFlex(t)) return axFlexTurn(t) || axPlanTurn(t);
+            if (i0.add) return axAddTurn(t);
+            /* re-timing with no time given yet: ask for the time instead of a dead end */
+            if (i0.move && axExplicitStart(t) === null) {
+              const kt2 = axKey(t);
+              const hit2 = T.filter((x) => { const k = axKey(x.n); return !!k && kt2.indexOf(k) >= 0; })
+                .sort((a, b) => axKey(b.n).length - axKey(a.n).length)[0];
+              if (hit2) AXWAIT_TIME = { at: Date.now(), conv: CHS.current, name: hit2.n };
+              AXCHIPS = hit2 ? { conv: CHS.current, kind: "time", mode: "move", name: hit2.n } : { conv: CHS.current, kind: "pick", mode: "move" };
+              return axAskTime(axLangOf(t) === "ar");
+            }
+          } catch (e) { /* the normal path below still runs */ }
+          return null;
+        };
         if (!parsed) {
+          const lr0 = localRun();
+          if (lr0) { answer(lr0); return; }
           const salvaged = axSalvage(reply);
           if (salvaged) { answer(salvaged); return; }
           fallback(reply);
           return;
+        }
+        if (!parsed.actions || !parsed.actions.length) {
+          const lr1 = localRun();
+          if (lr1) { answer(lr1); return; }
         }
         let result;
         try { result = axRunActions(parsed, t, nm); }
@@ -11321,7 +12456,7 @@
         answer(result);
       }, () => {
         /* one retry, then a plain line in her language: never a raw error */
-        const again = C.withTimeout ? C.withTimeout(retry(), 25000) : retry();
+        const again = C.withTimeout ? C.withTimeout(retry(), 40000) : retry();
         again.then((res2) => {
           if (!current()) return;
           const reply2 = res2 && typeof res2.reply === "string" ? res2.reply.trim() : "";
@@ -11508,7 +12643,7 @@
     const AX_EN_FAIL = /(?:isn'?t available|is not available|internet connection|check your connection|try again|i'?m sorry|\bsorry\b|i (?:can'?t|cannot|could not|am unable)|something went wrong|an error occurred|service unavailable|rate limit)/i;
     function axCleanReply(text, ar, translating) {
       const s = String(text == null ? "" : text).trim();
-      const soft = ar ? "مش قادر أرد دلوقتي، جرّبي تاني." : "I can't answer right now, please try again.";
+      const soft = ar ? axGenderSay("مش قادر أرد دلوقتي، جرّب تاني.") : "I can't answer right now, please try again.";
       if (!s) return soft;
       if (AX_LEAK.test(s)) return soft;
       /* an English apology or error in an Arabic conversation, unless she asked for a translation */

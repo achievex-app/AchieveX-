@@ -107,7 +107,6 @@
      open and still ahead is armed; anything else is cancelled by key, so a task marked
      done, deleted or moved cannot fire later. */
   function taskAlarms(ST, T) {
-    var ar = /arab/i.test(String((ST && ST.lang) || ''));
     var have = armed(), want = {}, now = Date.now();
     var midnight = new Date();
     midnight.setHours(0, 0, 0, 0);
@@ -117,14 +116,13 @@
       var sAt = midnight.getTime() + s * 60000, eAt = midnight.getTime() + e * 60000;
       if (sAt > now + 20000) {
         want['task-' + t.id + '-s'] = { at: sAt, type: 'task',
-          title: ar ? 'وقت «' + t.n + '»' : 'Time for "' + t.n + '"',
-          body: ar ? 'ابدئي دلوقتي، وأنا معاكي خطوة بخطوة.' : 'Start now. I am with you, one step at a time.' };
+          title: 'Time for "' + t.n + '"',
+          body: 'Start now. I am with you, one step at a time.' };
       }
       if (eAt > now + 20000) {
         want['task-' + t.id + '-e'] = { at: eAt, type: 'task',
-          title: ar ? 'خلص وقت «' + t.n + '»؟' : 'Is it time up for "' + t.n + '"?',
-          body: ar ? 'لو خلصتيها علّمي عليها، ولو لسه كمّلي شوية — إنت أقرب مما تتخيلي 👏'
-                   : 'Tick it off if you are done. If not, a little more. You are closer than you think.' };
+          title: 'Is it time up for "' + t.n + '"?',
+          body: 'Tick it off if you are done. If not, a little more. You are closer than you think.' };
       }
     });
     Object.keys(have).forEach(function (k) {
